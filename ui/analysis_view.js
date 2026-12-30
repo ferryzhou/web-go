@@ -42,7 +42,7 @@ export class AnalysisView {
       if (analysis.elapsedMs != null) parts.push(`${Math.round(analysis.elapsedMs)} ms`);
       this.els.telemetry.textContent = parts.join(" · ");
     } else {
-      this.els.telemetry.textContent = "Play a move or run KataGo to inspect winrate & candidates.";
+      this.els.telemetry.textContent = "Play a move or run AI to inspect winrate & candidates.";
     }
 
     this._renderChart(analysisHistory, currentPly);
@@ -125,7 +125,7 @@ export class AnalysisView {
       const td = document.createElement("td");
       td.colSpan = 4;
       td.className = "empty-note";
-      td.textContent = "No KataGo analysis yet.";
+      td.textContent = "No analysis yet.";
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;

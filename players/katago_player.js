@@ -24,6 +24,10 @@ const B28_URLS = {
     "https://huggingface.co/kaya-go/kaya/resolve/main/kata1-b28c512nbt-s12043015936-d5616446734/kata1-b28c512nbt-s12043015936-d5616446734.fp16.onnx",
 };
 
+const MINI_AZGO_11_URLS = {
+  fp32: new URL("../models/mini_azgo_11x11_small.onnx", import.meta.url).href,
+};
+
 export class KataGoPlayer {
   constructor({ id, name, shortName, urls, defaultPrecision, defaultSims, fixedBatchSize = null, getCustomModel = null }) {
     this.id = id;
@@ -77,7 +81,7 @@ export class KataGoPlayer {
     } catch (err) {
       const detail = err?.message || String(err);
       throw new Error(
-        `Could not load ${this.shortName} (${detail}). Check your internet connection or try a smaller KataGo model.`
+        `Could not load ${this.shortName} (${detail}). Check your internet connection or try a smaller model.`
       );
     }
   }
@@ -132,7 +136,7 @@ export const kataGoB10Descriptor = {
   badge: "5.8 MB",
   description:
     "Official KataGo v8 network (kata1-b10c128, MIT) — fast downloads and smooth 19×19 play on CPU or WebGPU.",
-  supportedBoardSizes: [19, 13, 9, 7],
+  supportedBoardSizes: [19, 13, 11, 9, 7],
   defaultKomi: 7.5,
   settingsSchema: [
     {
@@ -189,7 +193,7 @@ export const kataGoSuperBrainDescriptor = {
   badge: "12 MB",
   description:
     "MCTS-distilled KataGo b12c192 trained from flagship b28c512nbt (200 visits) across 9×9–19×19 (MIT).",
-  supportedBoardSizes: [19, 13, 9, 7],
+  supportedBoardSizes: [19, 13, 11, 9, 7],
   defaultKomi: 7.5,
   settingsSchema: [
     {
@@ -245,7 +249,7 @@ export const kataGoB28Descriptor = {
   badge: "72 MB",
   description:
     "Official 28-block 512-channel KataGo (~14,040 Elo, MIT). 1-ply policy is already pro-strength; WebGPU recommended for multi-visit search.",
-  supportedBoardSizes: [19, 13, 9, 7],
+  supportedBoardSizes: [19, 13, 11, 9, 7],
   defaultKomi: 7.5,
   settingsSchema: [
     {
@@ -292,16 +296,63 @@ export const kataGoB28Descriptor = {
     }),
 };
 
+export const miniAzgo11SmallDescriptor = {
+  id: "mini-azgo-11x11-small",
+  name: "Mini-AZGo 11×11 (b6c64)",
+  shortName: "Mini-AZGo 11×11",
+  category: "azgo-nn",
+  badge: "1.9 MB",
+  description:
+    "Custom-trained 6-block 64-channel AlphaZero/KataGo ResNet for 11×11 Go (80% vs GNU Go L10 at 128 sims). Bundled locally — instant load.",
+  supportedBoardSizes: [11],
+  defaultKomi: 7.5,
+  settingsSchema: [
+    {
+      key: "sims",
+      label: "Simulations",
+      type: "select",
+      default: 64,
+      options: [
+        { value: 1, label: "1 (Instant Policy)" },
+        { value: 16, label: "16 (Quick)" },
+        { value: 32, label: "32 (Fast)" },
+        { value: 64, label: "64 (Strong · Default)" },
+        { value: 128, label: "128 (Match · 80% vs GNU Go L10)" },
+        { value: 256, label: "256 (Very Deep)" },
+      ],
+    },
+    {
+      key: "temperature",
+      label: "Temperature",
+      type: "range",
+      min: 0.0,
+      max: 0.5,
+      step: 0.05,
+      default: 0.0,
+    },
+  ],
+  create: () =>
+    new KataGoPlayer({
+      id: "mini-azgo-11x11-small",
+      name: "Mini-AZGo 11×11 (b6c64)",
+      shortName: "Mini-AZGo 11×11",
+      urls: MINI_AZGO_11_URLS,
+      defaultPrecision: "fp32",
+      defaultSims: 64,
+      fixedBatchSize: 4,
+    }),
+};
+
 export function createCustomKataGoDescriptor(getCustomModelForColor) {
   return {
     id: "katago-custom",
-    name: "Custom KataGo (.onnx file)",
-    shortName: "Custom KataGo",
+    name: "Custom KataGo / AZGo (.onnx file)",
+    shortName: "Custom ONNX",
     category: "katago-custom",
     badge: "Local File",
     description:
-      "Load any local KataGo ONNX model (gobanlens or kaya/katago-onnx schema). Runs 100% locally in your browser.",
-    supportedBoardSizes: [19, 13, 9, 7],
+      "Load any local ONNX model (gobanlens, kaya/katago-onnx, or mini-alphazero-go schema). Runs 100% locally in your browser.",
+    supportedBoardSizes: [19, 13, 11, 9, 7],
     defaultKomi: 7.5,
     settingsSchema: [
       {
@@ -337,8 +388,8 @@ export function createCustomKataGoDescriptor(getCustomModelForColor) {
     create: () =>
       new KataGoPlayer({
         id: "katago-custom",
-        name: "Custom KataGo (.onnx file)",
-        shortName: "Custom KataGo",
+        name: "Custom KataGo / AZGo (.onnx file)",
+        shortName: "Custom ONNX",
         defaultSims: 4,
         getCustomModel: getCustomModelForColor,
       }),

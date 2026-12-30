@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Web Go — KataGo 19×19 in Your Browser (Zero Backend)</title>
+  <title>Web Go — KataGo &amp; Mini-AZGo in Your Browser (Zero Backend)</title>
   <meta
     name="description"
-    content="Play 19×19 Go in your browser with zero backend: Human vs KataGo or KataGo vs KataGo featuring b10c128, b12c192 Super-Brain, b28c512nbt, and custom local KataGo ONNX models."
+    content="Play Go (7×7–19×19) in your browser with zero backend: Human vs AI or AI vs AI featuring KataGo (b10c128, b12c192 Super-Brain, b28c512nbt), bundled Mini-AZGo 11×11 (b6c64), and custom local ONNX models."
   />
   <link rel="stylesheet" href="styles.css" />
   <script>
@@ -25,7 +25,7 @@
         <div class="brand-row">
           <h1>Web Go</h1>
         </div>
-        <div class="brand-sub">100% client-side KataGo (19×19 default) — decoupled UI, pluggable KataGo ONNX models, zero backend</div>
+        <div class="brand-sub">100% client-side Go (19×19 default, 11×11 Mini-AZGo bundled) — decoupled UI, pluggable ONNX models, zero backend</div>
       </div>
       <nav class="header-nav" aria-label="Site navigation">
         <a href="https://github.com/ferryzhou/web-go" target="_blank" rel="noopener" class="nav-link">GitHub ↗</a>
@@ -221,10 +221,11 @@
 
     <footer class="site-footer">
       <span>
-        Models (MIT License, KataGo / David Wu et al.):
+        Models: KataGo (MIT,
         <a href="https://huggingface.co/dlwj/gobanlens-v3" target="_blank" rel="noopener">b10c128</a> ·
         <a href="https://huggingface.co/dlwj/gobanlens-superbrain" target="_blank" rel="noopener">b12c192 Super-Brain</a> ·
-        <a href="https://huggingface.co/kaya-go/kaya" target="_blank" rel="noopener">b28c512nbt</a>
+        <a href="https://huggingface.co/kaya-go/kaya" target="_blank" rel="noopener">b28c512nbt</a>) ·
+        <a href="https://github.com/ferryzhou/mini-alphazero-go" target="_blank" rel="noopener">Mini-AZGo 11×11 (b6c64)</a>
       </span>
       <span>
         Runs 100% locally via <a href="https://onnxruntime.ai/docs/tutorials/web/" target="_blank" rel="noopener">ONNX Runtime Web</a> (WebGPU / WASM) with browser caching.

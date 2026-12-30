@@ -5,6 +5,12 @@
 
 import { GoBoard } from "../core/go_board.js";
 import {
+  AZGO_FEATURE_PLANES,
+  decodeAzgoOutputs,
+  encodeAzgoFeatures,
+  isAzgoSchema,
+} from "../core/azgo_features.js";
+import {
   KATAGO_GLOBAL_FEATURES,
   KATAGO_SPATIAL_PLANES,
   decodeKataGoModelOutputs,
@@ -30,7 +36,25 @@ const SCHEMA_IO = {
     globalName: "global_input",
     fetches: ["policy", "value", "miscvalue", "ownership"],
   },
+  azgo: {
+    binName: "features",
+    globalName: null,
+    fetches: ["policy_logits", "value", "ownership", "score"],
+  },
 };
+
+function detectModelSchema(inputNames = [], outputNames = []) {
+  if (isAzgoSchema(inputNames, outputNames)) {
+    return "azgo";
+  }
+  return detectKataGoSchema(inputNames, outputNames);
+}
+
+function availableFetches(session, schema) {
+  const wanted = SCHEMA_IO[schema].fetches;
+  if (!session.outputNames?.length) return wanted;
+  return wanted.filter((name) => session.outputNames.includes(name));
+}
 
 let ortPromise = null;
 const sessionCache = new Map(); // modelKey -> { session, backend, schema, inputDtype, ort }
@@ -239,6 +263,26 @@ async function detectWebGpu() {
 
 async function testSessionRun(ort, session, schema, inputDtype) {
   const io = SCHEMA_IO[schema];
+  if (schema === "azgo") {
+    const n = 11;
+    const fT = makeFloatTensor(
+      ort,
+      new Float32Array(AZGO_FEATURE_PLANES * n * n),
+      [1, AZGO_FEATURE_PLANES, n, n],
+      inputDtype
+    );
+    let out;
+    try {
+      out = await session.run({ [io.binName]: fT }, availableFetches(session, schema));
+    } finally {
+      fT.dispose?.();
+      if (out) {
+        for (const t of Object.values(out)) t.dispose?.();
+      }
+    }
+    return;
+  }
+
   const n = 9;
   const bT = makeFloatTensor(
     ort,
@@ -297,7 +341,7 @@ async function ensureSession({ requestId, modelKey, modelUrl, modelBytes, prefer
         executionProviders: ["webgpu"],
         graphOptimizationLevel: "all",
       });
-      schema = detectKataGoSchema(session.inputNames || [], session.outputNames || []);
+      schema = detectModelSchema(session.inputNames || [], session.outputNames || []);
       inputDtype = detectInputDtype(session, schema);
       await testSessionRun(ort, session, schema, inputDtype);
       backend = "WebGPU";
@@ -314,7 +358,7 @@ async function ensureSession({ requestId, modelKey, modelUrl, modelBytes, prefer
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
     });
-    schema = detectKataGoSchema(session.inputNames || [], session.outputNames || []);
+    schema = detectModelSchema(session.inputNames || [], session.outputNames || []);
     inputDtype = detectInputDtype(session, schema);
     backend = "WASM CPU";
   }
@@ -322,6 +366,53 @@ async function ensureSession({ requestId, modelKey, modelUrl, modelBytes, prefer
   const entry = { session, backend, schema, inputDtype, ort };
   sessionCache.set(modelKey, entry);
   return entry;
+}
+
+async function evalAzgoBatch(entry, boards) {
+  const { session, inputDtype, ort } = entry;
+  const io = SCHEMA_IO.azgo;
+  const B = boards.length;
+  const n = boards[0].boardSize;
+  const nc = n * n;
+  const spSize = AZGO_FEATURE_PLANES * nc;
+
+  const flatFeats = new Float32Array(B * spSize);
+  for (let i = 0; i < B; i++) {
+    flatFeats.set(encodeAzgoFeatures(boards[i]), i * spSize);
+  }
+
+  const featTensor = makeFloatTensor(
+    ort,
+    flatFeats,
+    [B, AZGO_FEATURE_PLANES, n, n],
+    inputDtype
+  );
+  let outputs;
+  try {
+    outputs = await session.run({ [io.binName]: featTensor }, availableFetches(session, "azgo"));
+    const [policyLogits, value, ownership, score] = await Promise.all([
+      readTensorData(outputs.policy_logits),
+      readTensorData(outputs.value),
+      outputs.ownership ? readTensorData(outputs.ownership) : Promise.resolve(null),
+      outputs.score ? readTensorData(outputs.score) : Promise.resolve(null),
+    ]);
+    const decodedInput = {
+      policy_logits: policyLogits,
+      value,
+      ownership,
+      score,
+    };
+    const results = new Array(B);
+    for (let i = 0; i < B; i++) {
+      results[i] = decodeAzgoOutputs(decodedInput, n, i);
+    }
+    return results;
+  } finally {
+    featTensor.dispose?.();
+    if (outputs) {
+      for (const t of Object.values(outputs)) t.dispose?.();
+    }
+  }
 }
 
 async function evalKataGoBatch(entry, boards) {
@@ -437,7 +528,11 @@ self.addEventListener("message", async (ev) => {
       }
 
       const defaultBatch = board.boardSize >= 13 ? 2 : 4;
-      const res = await runBatchedPuctMcts(board, (boards) => evalKataGoBatch(entry, boards), {
+      const evalFn =
+        entry.schema === "azgo"
+          ? (boards) => evalAzgoBatch(entry, boards)
+          : (boards) => evalKataGoBatch(entry, boards);
+      const res = await runBatchedPuctMcts(board, evalFn, {
         numSims: cfg.sims ?? 8,
         batchSize: cfg.batchSize ?? defaultBatch,
         temperature: cfg.temperature ?? 0.0,

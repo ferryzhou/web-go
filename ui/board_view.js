@@ -19,6 +19,7 @@ function el(tag, attrs = {}, parent = null) {
 function getStarPoints(n) {
   if (n === 7) return [[2, 2], [2, 4], [4, 2], [4, 4], [3, 3]];
   if (n === 9) return [[2, 2], [2, 6], [6, 2], [6, 6], [4, 4]];
+  if (n === 11) return [[2, 2], [2, 8], [8, 2], [8, 8], [5, 5]];
   if (n === 13) return [[3, 3], [3, 9], [9, 3], [9, 9], [6, 6]];
   if (n === 19) {
     return [
@@ -111,7 +112,7 @@ export class BoardView {
 
   _computeGeometry(n) {
     const W = 760;
-    const labelMargin = n >= 19 ? 25 : n >= 13 ? 27 : 30;
+    const labelMargin = n >= 19 ? 25 : n >= 13 ? 27 : n >= 11 ? 28 : 30;
     const cell = (W - 2 * labelMargin) / n;
     const pad = labelMargin + 0.5 * cell;
     const span = W - pad * 2;
@@ -160,7 +161,7 @@ export class BoardView {
       "stroke-width": 4,
     }, this._layerBoard);
 
-    const strokeW = n >= 19 ? 1.05 : n >= 13 ? 1.3 : 1.55;
+    const strokeW = n >= 19 ? 1.05 : n >= 13 ? 1.3 : n >= 11 ? 1.45 : 1.55;
     for (let i = 0; i < n; i++) {
       const x = cx(i);
       const y = cy(i);
@@ -194,7 +195,7 @@ export class BoardView {
       }, this._layerBoard);
     }
 
-    const labelSize = n >= 19 ? 12.5 : n >= 13 ? 14.5 : 16;
+    const labelSize = n >= 19 ? 12.5 : n >= 13 ? 14.5 : n >= 11 ? 15 : 16;
     const labelOffset = labelMargin * 0.52;
     for (let i = 0; i < n; i++) {
       const letter = GTP_COLS[i];

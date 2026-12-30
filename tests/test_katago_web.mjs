@@ -24,10 +24,17 @@ import {
   detectKataGoSchema,
   encodeKataGoFeatures,
 } from "../core/katago_features.js";
+import {
+  AZGO_FEATURE_PLANES,
+  decodeAzgoOutputs,
+  encodeAzgoFeatures,
+  isAzgoSchema,
+} from "../core/azgo_features.js";
 import { runBatchedPuctMcts } from "../core/mcts.js";
 import { GameController } from "../core/game_controller.js";
 import { PlayerRegistry } from "../core/player_interface.js";
 import { humanPlayerDescriptor } from "../players/human_player.js";
+import { createDefaultRegistry } from "../players/register_players.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -337,11 +344,149 @@ test("UI modules stay strictly decoupled from ONNX Runtime, MCTS, feature encode
   const uiDir = path.join(ROOT, "ui");
   const files = fs.readdirSync(uiDir).filter((f) => f.endsWith(".js"));
   assert.ok(files.length >= 3);
-  const forbidden = [/onnxruntime/, /mcts\.js/, /katago_features\.js/, /workers\//, /worker_client\.js/];
+  const forbidden = [
+    /onnxruntime/,
+    /mcts\.js/,
+    /katago_features\.js/,
+    /azgo_features\.js/,
+    /workers\//,
+    /worker_client\.js/,
+  ];
   for (const fn of files) {
     const src = fs.readFileSync(path.join(uiDir, fn), "utf-8");
     for (const pat of forbidden) {
       assert.equal(pat.test(src), false, `ui/${fn} must not reference ${pat}`);
     }
+  }
+});
+
+test("11x11 GoBoard GTP coordinates, captures, simple ko, and SGF export work cleanly", () => {
+  assert.equal(actionToGtp(0, 11), "A1");
+  assert.equal(actionToGtp(5 * 11 + 5, 11), "F6");
+  assert.equal(actionToGtp(10 * 11 + 10, 11), "L11");
+  assert.equal(actionToGtp(121, 11), "pass");
+  assert.equal(gtpToAction("I6", 11), null);
+  assert.equal(gtpToAction("L11", 11), 120);
+
+  const b = new GoBoard(11, 7.5);
+  assert.equal(b.numCells, 121);
+  // Corner simple ko on 11x11: B(0,1) W(0,2) B(1,0) W(1,3) B(2,1) W(2,2) B(1,2) W(1,1)
+  for (const [r, c] of [[0, 1], [0, 2], [1, 0], [1, 3], [2, 1], [2, 2], [1, 2], [1, 1]]) {
+    assert.equal(b.play(r * 11 + c), true);
+  }
+  assert.equal(b.capturedByWhite, 1);
+  assert.equal(b.simpleKo, 1 * 11 + 2);
+  assert.equal(b.isLegal(1 * 11 + 2), false);
+
+  const sgf = exportSgf(b, { blackName: "Human", whiteName: "Mini-AZGo 11×11" });
+  assert.ok(sgf.includes("SZ[11]"));
+  assert.ok(sgf.includes("KM[7.5]"));
+});
+
+test("encodeAzgoFeatures covers all 17 planes accurately including liberty buckets, ko, history, pass, and legal mask", () => {
+  const b = new GoBoard(11, 7.5);
+  const nc = 121;
+  // Build a simple ko plus a 2-liberty group and a 3+-liberty stone
+  const seq = [
+    [0, 1], [0, 2],
+    [1, 0], [1, 3],
+    [2, 1], [2, 2],
+    [1, 2], [1, 1], // W captures B@(1,2) -> simpleKo = (1,2) = 13, B to play
+  ];
+  for (const [r, c] of seq) {
+    assert.equal(b.play(r * 11 + c), true);
+  }
+  const f = encodeAzgoFeatures(b);
+  assert.equal(f.length, AZGO_FEATURE_PLANES * nc);
+
+  // Plane 0: self (BLACK), Plane 1: opp (WHITE), Plane 2: empty
+  assert.equal(f[0 * nc + (0 * 11 + 1)], 1.0);
+  assert.equal(f[1 * nc + (1 * 11 + 1)], 1.0);
+  assert.equal(f[2 * nc + (1 * 11 + 2)], 1.0);
+
+  // Liberty buckets:
+  // W@(1,1) has 1 lib -> (1,2) -> opp 1 lib (plane 6)
+  assert.equal(f[6 * nc + (1 * 11 + 1)], 1.0);
+  // B@(0,1) has 2 libs (0,0) and (1,1)? No, (1,1) occupied by W -> 1 lib (0,0)!
+  assert.equal(f[3 * nc + (0 * 11 + 1)], 1.0);
+  // B@(1,0) has 2 libs (0,0) and (2,0) -> self 2 libs (plane 4)
+  assert.equal(f[4 * nc + (1 * 11 + 0)], 1.0);
+  // W@(0,2) has 2 libs (0,3) and (1,2) -> opp 2 libs (plane 7)
+  assert.equal(f[7 * nc + (0 * 11 + 2)], 1.0);
+  // W@(1,3) has 3 libs (0,3), (1,4), (2,3) -> opp 3+ libs (plane 8)
+  assert.equal(f[8 * nc + (1 * 11 + 3)], 1.0);
+
+  // Play a B stone with 3+ libs on a separate position check
+  const b3 = b.clone();
+  assert.equal(b3.play(5 * 11 + 5), true); // B center (4 libs)
+  assert.equal(b3.play(121), true); // W pass -> B to play
+  const f3 = encodeAzgoFeatures(b3);
+  assert.equal(f3[5 * nc + (5 * 11 + 5)], 1.0); // self 3+ libs
+  // Plane 14: previous move was PASS
+  assert.equal(f3[14 * nc], 1.0);
+  assert.equal(f3[14 * nc + nc - 1], 1.0);
+  // Plane 10..13: last 4 on-board moves preserved across pass
+  assert.equal(f3[10 * nc + (5 * 11 + 5)], 1.0);
+  assert.equal(f3[11 * nc + (1 * 11 + 1)], 1.0);
+  assert.equal(f3[12 * nc + (1 * 11 + 2)], 1.0);
+  assert.equal(f3[13 * nc + (2 * 11 + 2)], 1.0);
+
+  // Plane 9: simple ko at (1,2)
+  assert.equal(f[9 * nc + (1 * 11 + 2)], 1.0);
+  // Plane 14: no pass on b
+  assert.equal(f[14 * nc], 0.0);
+  // Plane 15: BLACK to play on b
+  assert.equal(f[15 * nc], 1.0);
+  // Plane 16: legal mask forbids ko point (1,2) and occupied (1,1), allows (5,5)
+  assert.equal(f[16 * nc + (1 * 11 + 2)], 0.0);
+  assert.equal(f[16 * nc + (1 * 11 + 1)], 0.0);
+  assert.equal(f[16 * nc + (5 * 11 + 5)], 1.0);
+});
+
+test("isAzgoSchema and decodeAzgoOutputs handle batched 11x11 tensors with no Y-flip", () => {
+  assert.equal(isAzgoSchema(["features"], ["policy_logits", "value", "ownership", "score"]), true);
+  assert.equal(isAzgoSchema(["features"], ["policy_logits", "value"]), true);
+  assert.equal(isAzgoSchema(["bin_inputs", "global_inputs"], ["policy_board", "ownership"]), false);
+
+  const n = 11;
+  const nc = 121;
+  const numActions = nc + 1;
+  const B = 2;
+  const pol = new Float32Array(B * numActions);
+  const val = new Float32Array([0.6, -0.4]);
+  const own = new Float32Array(B * nc);
+  const scr = new Float32Array([0.05, -0.1]);
+
+  // Batch 0: bottom-left A1 (0) and pass (121)
+  pol[0] = 4.25;
+  pol[nc] = -1.75;
+  own[0] = 0.77;
+  // Batch 1: top-right L11 (120)
+  pol[numActions + 120] = 6.5;
+  own[nc + 120] = -0.55;
+
+  const d0 = decodeAzgoOutputs({ policy_logits: pol, value: val, ownership: own, score: scr }, n, 0);
+  assert.equal(d0.policyLogits[0], 4.25);
+  assert.equal(d0.policyLogits[nc], -1.75);
+  assert.ok(Math.abs(d0.value - 0.6) < 1e-6);
+  assert.ok(Math.abs(d0.winrate - 0.8) < 1e-6);
+  assert.ok(Math.abs(d0.scoreLead - 0.05 * 121) < 1e-5);
+  assert.ok(Math.abs(d0.ownership[0] - 0.77) < 1e-6);
+
+  const d1 = decodeAzgoOutputs({ policy_logits: pol, value: val, ownership: own, score: scr }, n, 1);
+  assert.equal(d1.policyLogits[120], 6.5);
+  assert.ok(Math.abs(d1.value - -0.4) < 1e-6);
+  assert.ok(Math.abs(d1.winrate - 0.3) < 1e-6);
+  assert.ok(Math.abs(d1.scoreLead - -0.1 * 121) < 1e-5);
+  assert.ok(Math.abs(d1.ownership[120] - -0.55) < 1e-6);
+});
+
+test("createDefaultRegistry registers Mini-AZGo strictly on 11x11 and enables 11x11 for Human & KataGo", () => {
+  const reg = createDefaultRegistry(() => null);
+  assert.equal(reg.isSupported("mini-azgo-11x11-small", 11), true);
+  assert.equal(reg.isSupported("mini-azgo-11x11-small", 19), false);
+  assert.equal(reg.isSupported("mini-azgo-11x11-small", 9), false);
+  for (const id of ["human", "katago-b10c128", "katago-b12c192", "katago-b28c512nbt", "katago-custom"]) {
+    assert.equal(reg.isSupported(id, 11), true, `${id} should support 11x11`);
   }
 });

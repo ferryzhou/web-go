@@ -60,7 +60,7 @@ export const humanPlayerDescriptor = {
   isHuman: true,
   badge: "Local",
   description: "Play moves by clicking the board (or pressing Pass / Resign).",
-  supportedBoardSizes: [19, 13, 9, 7],
+  supportedBoardSizes: [19, 13, 11, 9, 7],
   settingsSchema: [],
   create: () => new HumanPlayer(),
 };

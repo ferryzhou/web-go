@@ -148,7 +148,7 @@ function renderPresets() {
 function renderBoardSizeButtons() {
   const seg = el("board-size-seg");
   seg.innerHTML = "";
-  for (const size of [19, 13, 9, 7]) {
+  for (const size of [19, 13, 11, 9, 7]) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.id = `size-${size}`;
@@ -453,7 +453,7 @@ function renderState(st) {
       if (st.thinking) {
         renderThinkingBanner(st.thinking);
       } else {
-        sec.textContent = "Preparing board & KataGo model…";
+        sec.textContent = "Preparing board & AI model…";
         el("turn-spinner").style.display = "inline-block";
         el("download-progress-wrap").style.display = "none";
       }
@@ -675,9 +675,25 @@ function wireEvents() {
   });
 }
 
+function applyUrlPreset() {
+  try {
+    const presetId = new URLSearchParams(window.location.search).get("preset");
+    if (!presetId) return;
+    const preset = QUICK_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    pendingBoardSize = preset.boardSize;
+    pendingKomi = preset.komi;
+    pendingSpecs = {
+      [BLACK]: { id: preset.black.id, config: { ...preset.black.config } },
+      [WHITE]: { id: preset.white.id, config: { ...preset.white.config } },
+    };
+  } catch {}
+}
+
 // Bootstrap
 initThemeAndSound();
 renderPresets();
+applyUrlPreset();
 syncSetupControls();
 wireEvents();
 startNewGame();

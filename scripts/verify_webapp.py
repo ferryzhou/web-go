@@ -140,8 +140,13 @@ def main():
                 "katago-b10c128",
                 "katago-b12c192",
                 "katago-b28c512nbt",
+                "mini-azgo-11x11-small",
                 "katago-custom",
             ], f"Unexpected player list: {white_options}"
+            azgo_disabled_19 = page.evaluate(
+                "() => document.querySelector(\"#select-white option[value='mini-azgo-11x11-small']\").disabled"
+            )
+            assert azgo_disabled_19 is True, "mini-azgo-11x11-small must be disabled on 19x19"
 
             wait_for_human_turn(page, 361, timeout_s=150)
             page.locator("#goban-container svg [data-coord='Q16']").click()
@@ -251,6 +256,61 @@ def main():
             print(f"  Scored 9x9 card: headline={s_head!r}, badges=({s_b},{s_w})")
             assert s_b == "LOSS" and s_w == "WIN" and "White Wins" in s_head
             page.screenshot(path=str(SCRATCH_DIR / "webgo_gameover_dark.png"), full_page=True)
+
+            # 5. Bundled Mini-AZGo 11x11 (b6c64) preset, multi-turn gameplay & ownership
+            print("[5/5] Testing bundled Mini-AZGo 11x11 (b6c64) preset, multi-turn play, ?preset= URL & 11x11 mobile ...")
+            page.locator("#preset-human-vs-azgo-11").click()
+            wait_for_human_turn(page, 121, timeout_s=60)
+            assert page.locator("#size-11.active").count() == 1, "11x11 should be active"
+            assert page.locator("#goban-container svg [data-coord='L11']").count() == 1, "L11 should exist on 11x11"
+            assert page.locator("#select-white").input_value() == "mini-azgo-11x11-small"
+            assert page.locator("#komi-input").input_value() == "7.5"
+
+            t0 = time.time()
+            page.locator("#goban-container svg [data-coord='F6']").click()
+            wait_for_move_count(page, 2, timeout_s=90)
+            dt1 = time.time() - t0
+            moves_azgo1 = get_moves(page)
+            wr_azgo = page.locator("#wr-black").inner_text()
+            lead_azgo = page.locator("#wr-lead").inner_text()
+            backend_azgo = page.locator("#backend-badge").inner_text().strip()
+            top_azgo = page.locator("#top-moves-body tr").count()
+            print(
+                f"  Mini-AZGo move 2 ({dt1:.2f}s): moves={moves_azgo1}, wr={wr_azgo}, "
+                f"lead={lead_azgo}, backend={backend_azgo}, top={top_azgo}"
+            )
+            assert "F6" in moves_azgo1[0]
+            assert "pass" not in moves_azgo1[1].lower()
+            assert wr_azgo != "B —" and lead_azgo != "—" and backend_azgo != "" and top_azgo >= 1
+
+            t1 = time.time()
+            page.locator("#goban-container svg [data-coord='D4']").click()
+            wait_for_move_count(page, 4, timeout_s=90)
+            dt2 = time.time() - t1
+            moves_azgo2 = get_moves(page)
+            print(f"  Mini-AZGo move 4 ({dt2:.2f}s): moves={moves_azgo2}")
+            assert "D4" in moves_azgo2[2]
+            assert "pass" not in moves_azgo2[3].lower()
+
+            page.locator("#chk-ownership").check()
+            time.sleep(0.3)
+            page.screenshot(path=str(SCRATCH_DIR / "webgo_11x11_azgo_dark.png"), full_page=True)
+
+            # Mobile 390px viewport check on 11x11
+            page.set_viewport_size({"width": 390, "height": 844})
+            time.sleep(0.35)
+            overflow_11 = page.evaluate(
+                "() => document.documentElement.scrollWidth > window.innerWidth + 1"
+            )
+            page.screenshot(path=str(SCRATCH_DIR / "webgo_11x11_mobile_dark.png"), full_page=True)
+            assert not overflow_11, "Horizontal overflow detected on 390px mobile viewport (11x11)!"
+
+            # Restore desktop & verify ?preset=human-vs-azgo-11 query parameter
+            page.set_viewport_size({"width": 1440, "height": 980})
+            page.goto(f"{base_url}/?preset=human-vs-azgo-11", wait_until="domcontentloaded")
+            wait_for_human_turn(page, 121, timeout_s=60)
+            assert page.locator("#size-11.active").count() == 1, "?preset=human-vs-azgo-11 should activate 11x11"
+            assert page.locator("#select-white").input_value() == "mini-azgo-11x11-small"
 
             # Mobile 390px viewport check on 19x19
             page.locator("#size-19").click()
