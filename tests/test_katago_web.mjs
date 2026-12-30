@@ -1,0 +1,347 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  BLACK,
+  GoBoard,
+  WHITE,
+  actionToGtp,
+  exportSgf,
+  gtpToAction,
+  hashToHex,
+} from "../core/go_board.js";
+import {
+  KATAGO_GLOBAL_FEATURES,
+  KATAGO_SPATIAL_PLANES,
+  analyzeLadders,
+  computeKomiParityWave,
+  decodeKataGoModelOutputs,
+  decodeKataGoOutputs,
+  decodeKayaKataGoOutputs,
+  detectKataGoSchema,
+  encodeKataGoFeatures,
+} from "../core/katago_features.js";
+import { runBatchedPuctMcts } from "../core/mcts.js";
+import { GameController } from "../core/game_controller.js";
+import { PlayerRegistry } from "../core/player_interface.js";
+import { humanPlayerDescriptor } from "../players/human_player.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+
+test("GoBoard defaults to 19x19, handles captures, suicide rejection, simple ko, and snapshot round-trip", () => {
+  const b = new GoBoard();
+  assert.equal(b.boardSize, 19);
+  assert.equal(b.numCells, 361);
+  assert.equal(b.komi, 7.5);
+  assert.equal(b.passAction, 361);
+
+  // Clean capture & suicide test on 9x9
+  const g = new GoBoard(9, 7.5);
+  assert.equal(g.play(gtpToAction("A1", 9)), true); // B
+  assert.equal(g.play(gtpToAction("B1", 9)), true); // W
+  assert.equal(g.play(gtpToAction("E5", 9)), true); // B
+  assert.equal(g.play(gtpToAction("A2", 9)), true); // W captures B@A1
+  assert.equal(g.grid[gtpToAction("A1", 9)], 0);
+  assert.equal(g.capturedByWhite, 1);
+  // Suicide at A1 is illegal for Black
+  assert.equal(g.isLegal(gtpToAction("A1", 9)), false);
+
+  // Simple ko test on 5x5
+  const ko = new GoBoard(5, 2.5);
+  ko.grid[0 * 5 + 2] = WHITE;
+  ko.grid[2 * 5 + 2] = WHITE;
+  ko.grid[1 * 5 + 3] = WHITE;
+  ko.grid[0 * 5 + 1] = BLACK;
+  ko.grid[2 * 5 + 1] = BLACK;
+  ko.grid[1 * 5 + 0] = BLACK;
+  ko.grid[1 * 5 + 2] = BLACK; // single stone in atari at B2 (1,1)
+  ko.toPlay = WHITE;
+  assert.equal(ko.play(1 * 5 + 1), true); // W captures B@C2 -> simple ko at C2 (1,2)
+  assert.equal(ko.simpleKo, 1 * 5 + 2);
+  assert.equal(ko.isLegal(1 * 5 + 2), false);
+
+  // Snapshot round-trip preserves 64-bit Zobrist hash & legal mask
+  const snap = ko.toSnapshot();
+  const restored = GoBoard.fromSnapshot(snap);
+  assert.equal(hashToHex(restored.boardHash), hashToHex(ko.boardHash));
+  assert.deepEqual(Array.from(restored.getLegalMask()), Array.from(ko.getLegalMask()));
+});
+
+test("GTP coordinates round-trip cleanly on 19x19 (skipping I) and SGF uses web-go:katago", () => {
+  assert.equal(actionToGtp(0, 19), "A1");
+  assert.equal(actionToGtp(18, 19), "T1");
+  assert.equal(actionToGtp(18 * 19, 19), "A19");
+  assert.equal(actionToGtp(19 * 19 - 1, 19), "T19");
+  assert.equal(actionToGtp(361, 19), "pass");
+  assert.equal(gtpToAction("Q16", 19), 15 * 19 + 15);
+  assert.equal(gtpToAction("D4", 19), 3 * 19 + 3);
+  assert.equal(gtpToAction("T19", 19), 360);
+  assert.equal(gtpToAction("I10", 19), null);
+  assert.equal(gtpToAction("pass", 19), 361);
+
+  const b = new GoBoard(19, 7.5);
+  b.play(gtpToAction("Q16", 19));
+  b.play(gtpToAction("D4", 19));
+  const sgf = exportSgf(b, { blackName: "Human", whiteName: "KataGo b10c128", result: "B+R" });
+  assert.ok(sgf.includes("AP[web-go:katago]"));
+  assert.ok(sgf.includes("SZ[19]"));
+  assert.ok(sgf.includes("KM[7.5]"));
+  assert.ok(sgf.includes("RE[B+R]"));
+  assert.ok(sgf.includes(";B[pd]"));
+  assert.ok(sgf.includes(";W[dp]"));
+});
+
+test("Positional superko bans repeating an earlier board state even without simple ko", () => {
+  const b = new GoBoard(5, 2.5);
+  // Seed an earlier hash matching a capture-resulting state (no simple ko)
+  const target = gtpToAction("C3", 5);
+  const b2 = b.clone();
+  b2.play(target);
+  // Insert b2's hash into b.hashSet while simpleKo stays -1
+  b.hashSet.add(b2.boardHash);
+  assert.equal(b.simpleKo, -1);
+  assert.equal(b.isSuperKoBanned(target), true);
+  assert.equal(b.isLegal(target), false);
+});
+
+test("KataGo fillRowV7 encoder works on 19x19 and 9x9 with history, ko, ladders, and komi parity", () => {
+  const b = new GoBoard(19, 7.5);
+  b.play(gtpToAction("Q16", 19)); // B
+  b.play(gtpToAction("D4", 19));  // W
+  b.play(361);                    // B pass -> W to play
+
+  const { binInputs, globalInputs } = encodeKataGoFeatures(b);
+  const nc = 19 * 19;
+  assert.equal(binInputs.length, KATAGO_SPATIAL_PLANES * nc);
+  assert.equal(globalInputs.length, KATAGO_GLOBAL_FEATURES);
+
+  // Plane 0 all ones
+  assert.equal(binInputs[0], 1.0);
+  assert.equal(binInputs[nc - 1], 1.0);
+  // W stone at D4 (r=3, c=3 -> y=19-1-3=15, x=3)
+  const kpD4 = 15 * 19 + 3;
+  // B stone at Q16 (r=15, c=15 -> y=19-1-15=3, x=15)
+  const kpQ16 = 3 * 19 + 15;
+  assert.equal(binInputs[1 * nc + kpD4], 1.0);
+  assert.equal(binInputs[2 * nc + kpQ16], 1.0);
+  // Alternating history: -1=pass (global[0]), -2=D4 (plane 10), -3=Q16 (plane 11)
+  assert.equal(globalInputs[0], 1.0);
+  assert.equal(globalInputs[14], 1.0);
+  assert.equal(binInputs[10 * nc + kpD4], 1.0);
+  assert.equal(binInputs[11 * nc + kpQ16], 1.0);
+  // selfKomi for White = +7.5
+  assert.ok(Math.abs(globalInputs[5] - 7.5 / 20.0) < 1e-6);
+  assert.equal(globalInputs[6], 1.0);
+  assert.equal(globalInputs[7], 0.5);
+  assert.ok(Math.abs(computeKomiParityWave(7.5, 19) - 0.5) < 1e-6);
+  assert.ok(Math.abs(computeKomiParityWave(-7.5, 19) - -0.5) < 1e-6);
+  assert.ok(Math.abs(globalInputs[18] - 0.5) < 1e-6);
+
+  // Edge ladder check on 9x9
+  const grid = new Int8Array(81);
+  grid[0 * 9 + 1] = BLACK;
+  grid[1 * 9 + 1] = WHITE; // B has 2 libs (0,0) and (0,2)
+  const lad = analyzeLadders(grid, 9, WHITE);
+  assert.equal(lad.ladderStones[0 * 9 + 1], 1);
+  assert.equal(lad.workingMoves[0 * 9 + 2], 1);
+});
+
+test("detectKataGoSchema and dual decoders handle gobanlens and 6-head kaya outputs", () => {
+  assert.equal(detectKataGoSchema(["bin_inputs", "global_inputs"], ["policy_board", "ownership"]), "gobanlens");
+  assert.equal(detectKataGoSchema(["bin_input", "global_input"], ["policy", "value", "miscvalue", "ownership"]), "kaya");
+  assert.throws(() => detectKataGoSchema(["features"], ["policy_logits"]), /Unsupported KataGo ONNX schema/);
+
+  // gobanlens decoder
+  const n = 5;
+  const nc = n * n;
+  const pb = new Float32Array(nc);
+  pb[0 * n + 2] = 9.5; // y=0,x=2 -> r=4,c=2 (C5)
+  const own = new Float32Array(nc);
+  own[0 * n + 2] = 0.88;
+  const glOut = decodeKataGoOutputs(
+    {
+      policy_board: pb,
+      policy_pass: new Float32Array([-2.0]),
+      value_logits: new Float32Array([3.0, 0.0, -5.0]),
+      score_raw: new Float32Array([0.25, 0.1, 0.35, 0.5]),
+      ownership: own,
+    },
+    n,
+    0
+  );
+  assert.equal(glOut.policyLogits[4 * n + 2], 9.5);
+  assert.equal(glOut.policyLogits[nc], -2.0);
+  assert.ok(glOut.ownership[4 * n + 2] > 0.87);
+  assert.ok(glOut.winrate > 0.9);
+  assert.ok(Math.abs(glOut.scoreLead - 7.0) < 1e-5);
+
+  // kaya decoder with B=2, 6 policy heads ([2, 6, 26]), value [2, 3], miscvalue [2, 10], ownership [2, 1, 5, 5] (pre-tanh!)
+  const B = 2;
+  const numHeads = 6;
+  const numMoves = nc + 1;
+  const policyData = new Float32Array(B * numHeads * numMoves);
+  const valueData = new Float32Array(B * 3);
+  const miscData = new Float32Array(B * 10);
+  const ownRaw = new Float32Array(B * nc);
+
+  // Batch 0: head 0 peak at y=0, x=4 -> r=4, c=4 (E5 = 24), pass=-1.5
+  policyData[0 * numMoves + (0 * n + 4)] = 8.2;
+  policyData[0 * numMoves + nc] = -1.5;
+  // Noise in head 1 must be ignored
+  policyData[1 * numMoves + 0] = 999.0;
+  valueData.set([2.5, -0.5, -4.0], 0);
+  miscData[2] = -0.25; // lead = -5.0
+  ownRaw[0 * n + 4] = 2.0; // pre-tanh -> tanh(2.0) ≈ 0.9640
+
+  // Batch 1: head 0 peak at y=4, x=0 -> r=0, c=0 (A1 = 0), pass=1.25
+  const b1PolBase = 1 * numHeads * numMoves;
+  policyData[b1PolBase + (4 * n + 0)] = 6.75;
+  policyData[b1PolBase + nc] = 1.25;
+  valueData.set([-3.0, 2.0, -5.0], 3);
+  miscData[10 + 2] = 0.4; // lead = +8.0
+  ownRaw[nc + (4 * n + 0)] = -1.0; // pre-tanh -> tanh(-1.0) ≈ -0.7616
+
+  const kayaTensors = {
+    policy: { data: policyData, dims: [B, numHeads, numMoves] },
+    value: { data: valueData, dims: [B, 3] },
+    miscvalue: { data: miscData, dims: [B, 10] },
+    ownership: { data: ownRaw, dims: [B, 1, n, n] },
+  };
+
+  const k0 = decodeKayaKataGoOutputs(kayaTensors, n, 0);
+  assert.ok(Math.abs(k0.policyLogits[4 * n + 4] - 8.2) < 1e-5);
+  assert.equal(k0.policyLogits[0], 0.0);
+  assert.equal(k0.policyLogits[nc], -1.5);
+  assert.ok(k0.winrate > 0.9);
+  assert.ok(Math.abs(k0.scoreLead - -5.0) < 1e-5);
+  assert.ok(Math.abs(k0.ownership[4 * n + 4] - Math.tanh(2.0)) < 1e-5);
+
+  const k1 = decodeKataGoModelOutputs("kaya", kayaTensors, n, 1);
+  assert.equal(k1.policyLogits[0], 6.75);
+  assert.equal(k1.policyLogits[nc], 1.25);
+  assert.ok(k1.winrate < 0.05);
+  assert.ok(Math.abs(k1.scoreLead - 8.0) < 1e-5);
+  assert.ok(Math.abs(k1.ownership[0] - Math.tanh(-1.0)) < 1e-5);
+});
+
+test("runBatchedPuctMcts respects sign flips, raw-policy mode, and abort signal", async () => {
+  const b = new GoBoard(5, 2.5);
+  const targetMove = 2 * 5 + 2;
+
+  const fakeEval = async (boards) =>
+    boards.map((bd) => {
+      const logits = new Float32Array(26);
+      logits[targetMove] = bd.moveCount === 0 ? 5.0 : 0.0;
+      const own = new Float32Array(25).fill(0.4);
+      const hasC3 = bd.grid[targetMove] === BLACK;
+      const val = hasC3 ? (bd.toPlay === BLACK ? 0.9 : -0.9) : 0.0;
+      return { policyLogits: logits, value: val, scoreLead: 2.0, ownership: own };
+    });
+
+  const rawRes = await runBatchedPuctMcts(b, fakeEval, { numSims: 1 });
+  assert.equal(rawRes.action, targetMove);
+  assert.equal(rawRes.simsCompleted, 1);
+  assert.equal(rawRes.topMoves[0].action, targetMove);
+  assert.ok(rawRes.blackOwnership[0] > 0.39);
+
+  const searchRes = await runBatchedPuctMcts(b, fakeEval, { numSims: 24, batchSize: 4 });
+  assert.equal(searchRes.action, targetMove);
+  assert.ok(searchRes.blackWinrate > 0.75);
+  assert.ok(searchRes.simsCompleted >= 24);
+
+  const aborted = await runBatchedPuctMcts(b, fakeEval, { numSims: 24, shouldAbort: () => true });
+  assert.equal(aborted, null);
+});
+
+test("GameController defaults to 19x19/7.5 and handles H-vs-A undo, AI-vs-AI scoring, and resign", async () => {
+  const reg = new PlayerRegistry();
+  reg.register(humanPlayerDescriptor);
+  reg.register({
+    id: "det-katago",
+    name: "Deterministic KataGo",
+    shortName: "DetKata",
+    supportedBoardSizes: [19, 13, 9, 7],
+    settingsSchema: [],
+    create: () => ({
+      async init() {},
+      async chooseMove(snap, { signal }) {
+        const bd = GoBoard.fromSnapshot(snap);
+        await new Promise((r) => setTimeout(r, 10));
+        if (signal?.aborted) return null;
+        const action = bd.moveCount >= 3 ? bd.passAction : gtpToAction(bd.moveCount === 1 ? "D4" : "Q16", bd.boardSize);
+        return {
+          action: bd.isLegal(action) ? action : bd.passAction,
+          analysis: {
+            blackWinrate: 0.46,
+            blackScoreLead: -1.1,
+            topMoves: [{ action: bd.passAction, coord: "pass", visits: 4, prior: 0.2, blackWinrate: 0.46 }],
+            simsCompleted: 4,
+          },
+        };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const ctrl = new GameController(reg);
+  assert.equal(ctrl.board.boardSize, 19);
+  assert.equal(ctrl.board.komi, 7.5);
+
+  await ctrl.newGame({
+    boardSize: 19,
+    komi: 7.5,
+    blackSpec: { id: "human", config: {} },
+    whiteSpec: { id: "det-katago", config: {} },
+  });
+  assert.equal(ctrl.getState().isHumanTurn, true);
+  assert.equal(ctrl.playHumanMove(gtpToAction("Q16", 19)), true);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(ctrl.getState().snapshot.moveCount, 2);
+
+  ctrl.undo();
+  assert.equal(ctrl.getState().snapshot.moveCount, 0);
+  assert.equal(ctrl.getState().isHumanTurn, true);
+
+  // Resign during AI turn must still resign the human color (Black)
+  ctrl.playHumanMove(gtpToAction("Q16", 19));
+  await new Promise((r) => setTimeout(r, 2));
+  ctrl.resignCurrent();
+  const rs = ctrl.getState();
+  assert.equal(rs.status, "gameover");
+  assert.equal(rs.resignedBy, BLACK);
+  assert.equal(rs.resultInfo.winner, WHITE);
+  assert.equal(rs.resultInfo.headline, "White Wins by Resignation");
+
+  // AI-vs-AI scored ending on 9x9
+  await ctrl.newGame({
+    boardSize: 9,
+    komi: 7.5,
+    blackSpec: { id: "det-katago", config: {} },
+    whiteSpec: { id: "det-katago", config: {} },
+    autoStart: false,
+  });
+  for (let i = 0; i < 6 && ctrl.getState().status !== "gameover"; i++) {
+    await ctrl.stepOnce();
+  }
+  assert.equal(ctrl.getState().status, "gameover");
+  assert.ok(ctrl.getState().resultInfo.headline.includes("Wins"));
+  assert.ok(ctrl.exportSgf().includes("AP[web-go:katago]"));
+  await ctrl.dispose();
+});
+
+test("UI modules stay strictly decoupled from ONNX Runtime, MCTS, feature encoders, and workers", () => {
+  const uiDir = path.join(ROOT, "ui");
+  const files = fs.readdirSync(uiDir).filter((f) => f.endsWith(".js"));
+  assert.ok(files.length >= 3);
+  const forbidden = [/onnxruntime/, /mcts\.js/, /katago_features\.js/, /workers\//, /worker_client\.js/];
+  for (const fn of files) {
+    const src = fs.readFileSync(path.join(uiDir, fn), "utf-8");
+    for (const pat of forbidden) {
+      assert.equal(pat.test(src), false, `ui/${fn} must not reference ${pat}`);
+    }
+  }
+});

@@ -1,0 +1,287 @@
+"""End-to-end Playwright Chromium verification for Web Go (KataGo-only, 19x19 default).
+
+Serves repo root over local HTTP (zero backend), runs real browser games against:
+  1. Default 19x19 Human vs KataGo b10c128 (gobanlens schema, HF fetch + ORT Web)
+  2. 19x19 KataGo b10c128 vs KataGo b12c192 Super-Brain (AI vs AI, Pause, Step, Undo, SGF)
+  3. 19x19 Human vs KataGo b28c512nbt uint8 (kaya 6-head schema, real 71.7 MB HF fetch)
+  4. Game Over WIN/LOSS card (Resign + scored 9x9 double-pass) & 390px mobile overflow check
+
+Captures desktop dark, desktop light, b28, gameover, and mobile screenshots to SCRATCH_DIR.
+"""
+
+from __future__ import annotations
+
+import functools
+import http.server
+import os
+import socketserver
+import sys
+import threading
+import time
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRATCH_DIR = Path(
+    os.environ.get(
+        "SCREENSHOT_DIR",
+        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/c48af35f-10fa-40ea-86d5-f37dadf062a1/scratch",
+    )
+)
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+def start_server():
+    handler = functools.partial(QuietHandler, directory=str(ROOT))
+    httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    return httpd, port
+
+
+def wait_for_move_count(page, target_count: int, timeout_s: float = 120.0):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        cnt = page.locator("#move-history-grid .hist-chip").count()
+        if cnt >= target_count:
+            return cnt
+        err_vis = page.locator("#banner-error.visible").count()
+        if err_vis > 0:
+            raise AssertionError(
+                f"Error banner shown while waiting for move {target_count}: "
+                f"{page.locator('#banner-error-text').inner_text()}"
+            )
+        time.sleep(0.25)
+    raise TimeoutError(
+        f"Timed out after {timeout_s}s waiting for {target_count} moves "
+        f"(got {page.locator('#move-history-grid .hist-chip').count()}; "
+        f"status='{page.locator('#turn-primary-text').inner_text()} | "
+        f"{page.locator('#turn-secondary').inner_text()}')"
+    )
+
+
+def wait_for_human_turn(page, expected_intersections: int, timeout_s: float = 180.0):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        err_vis = page.locator("#banner-error.visible").count()
+        if err_vis > 0:
+            raise AssertionError(
+                f"Error banner shown while waiting for Human turn: "
+                f"{page.locator('#banner-error-text').inner_text()}"
+            )
+        n_pts = page.locator("#goban-container svg [data-coord]").count()
+        sec = page.locator("#turn-secondary").inner_text()
+        if n_pts == expected_intersections and "Your turn" in sec:
+            return
+        time.sleep(0.3)
+    raise TimeoutError(
+        f"Timed out after {timeout_s}s waiting for Human turn "
+        f"(pts={page.locator('#goban-container svg [data-coord]').count()}, "
+        f"status='{page.locator('#turn-primary-text').inner_text()} | "
+        f"{page.locator('#turn-secondary').inner_text()}')"
+    )
+
+
+def get_moves(page) -> list[str]:
+    return [t.strip() for t in page.locator("#move-history-grid .hist-chip").all_inner_texts()]
+
+
+def set_theme(page, mode: str):
+    is_light = page.evaluate("() => document.documentElement.classList.contains('light')")
+    if (mode == "light" and not is_light) or (mode == "dark" and is_light):
+        page.locator("#btn-theme").click()
+        time.sleep(0.25)
+
+
+def main():
+    SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
+    httpd, port = start_server()
+    base_url = f"http://127.0.0.1:{port}"
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 980})
+            page = context.new_page()
+
+            page.on(
+                "console",
+                lambda msg: console_errors.append(f"[{msg.type}] {msg.text}")
+                if msg.type == "error"
+                else None,
+            )
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            # 1. Default 19x19 Human vs KataGo b10c128
+            print(f"[1/4] Opening {base_url}/ — verifying default 19x19 Human vs KataGo b10c128 ...")
+            page.goto(f"{base_url}/", wait_until="domcontentloaded")
+            page.wait_for_selector("#goban-container svg [data-coord='Q16']", timeout=20000)
+            page.wait_for_selector("#goban-container svg [data-coord='T19']", timeout=5000)
+
+            assert page.locator("#size-19.active").count() == 1, "19x19 should be active by default"
+            assert page.locator("#komi-input").input_value() == "7.5", "Default komi should be 7.5"
+            assert page.locator("#select-black").input_value() == "human"
+            assert page.locator("#select-white").input_value() == "katago-b10c128"
+
+            white_options = page.evaluate(
+                "() => Array.from(document.querySelectorAll('#select-white option')).map(o => o.value)"
+            )
+            print(f"  Player options: {white_options}")
+            assert white_options == [
+                "human",
+                "katago-b10c128",
+                "katago-b12c192",
+                "katago-b28c512nbt",
+                "katago-custom",
+            ], f"Unexpected player list: {white_options}"
+
+            wait_for_human_turn(page, 361, timeout_s=150)
+            page.locator("#goban-container svg [data-coord='Q16']").click()
+            wait_for_move_count(page, 2, timeout_s=150)
+            moves_b10 = get_moves(page)
+            wr_b10 = page.locator("#wr-black").inner_text()
+            lead_b10 = page.locator("#wr-lead").inner_text()
+            backend_b10 = page.locator("#backend-badge").inner_text()
+            top_rows = page.locator("#top-moves-body tr").count()
+            print(f"  b10c128 19x19: moves={moves_b10}, wr={wr_b10}, lead={lead_b10}, backend={backend_b10}, top={top_rows}")
+            assert "Q16" in moves_b10[0]
+            assert "pass" not in moves_b10[1].lower()
+            assert "A1" not in moves_b10[1] and "T19" not in moves_b10[1]
+            assert wr_b10 != "B —" and lead_b10 != "—" and top_rows >= 1
+
+            set_theme(page, "dark")
+            page.locator("#chk-ownership").check()
+            time.sleep(0.3)
+            page.screenshot(path=str(SCRATCH_DIR / "webgo_19x19_dark.png"), full_page=True)
+
+            set_theme(page, "light")
+            page.screenshot(path=str(SCRATCH_DIR / "webgo_19x19_light.png"), full_page=True)
+
+            # 2. 19x19 KataGo b10c128 vs Super-Brain b12c192 (AI vs AI + Pause/Step/Undo/SGF)
+            print("[2/4] Testing 19x19 b10c128 vs Super-Brain b12c192 + Pause/Step/Undo/SGF ...")
+            set_theme(page, "dark")
+            page.locator("#select-black").select_option("katago-b10c128")
+            page.locator("#cfg-b-sims").select_option("1")
+            page.locator("#select-white").select_option("katago-b12c192")
+            page.locator("#cfg-w-sims").select_option("1")
+            page.locator("#btn-start").click()
+            wait_for_move_count(page, 2, timeout_s=150)
+            page.locator("#btn-pause-resume").click()
+            time.sleep(0.5)
+            # Wait briefly if a move finished right as we clicked Pause
+            cnt_paused = page.locator("#move-history-grid .hist-chip").count()
+            assert page.locator("#btn-pause-resume").inner_text().strip() == "Resume"
+            page.locator("#btn-step").click()
+            wait_for_move_count(page, cnt_paused + 1, timeout_s=90)
+            cnt_after_step = page.locator("#move-history-grid .hist-chip").count()
+            page.locator("#btn-undo").click()
+            time.sleep(0.3)
+            cnt_after_undo = page.locator("#move-history-grid .hist-chip").count()
+            assert cnt_after_undo == cnt_after_step - 1, (
+                f"Expected undo {cnt_after_step} -> {cnt_after_step - 1}, got {cnt_after_undo}"
+            )
+            with page.expect_download() as dl_info:
+                page.locator("#btn-export-sgf").click()
+            sgf_text = Path(dl_info.value.path()).read_text()
+            assert sgf_text.startswith("(;GM[1]FF[4]") and "SZ[19]" in sgf_text and "AP[web-go:katago]" in sgf_text
+            print(f"  Super-Brain AI-vs-AI OK: moves={get_moves(page)}, sgf_len={len(sgf_text)}")
+
+            # 3. 19x19 Flagship KataGo b28c512nbt uint8 (kaya 6-head schema)
+            print("[3/4] Testing 19x19 Human vs KataGo b28c512nbt uint8 (kaya schema, 71.7 MB HF fetch) ...")
+            page.locator("#select-black").select_option("human")
+            page.locator("#select-white").select_option("katago-b28c512nbt")
+            page.locator("#cfg-w-precision").select_option("uint8")
+            page.locator("#cfg-w-sims").select_option("1")
+            page.locator("#btn-start").click()
+            wait_for_human_turn(page, 361, timeout_s=240)
+            page.locator("#goban-container svg [data-coord='D4']").click()
+            wait_for_move_count(page, 2, timeout_s=180)
+            moves_b28 = get_moves(page)
+            wr_b28 = page.locator("#wr-black").inner_text()
+            lead_b28 = page.locator("#wr-lead").inner_text()
+            backend_b28 = page.locator("#backend-badge").inner_text()
+            print(f"  b28c512nbt 19x19: moves={moves_b28}, wr={wr_b28}, lead={lead_b28}, backend={backend_b28}")
+            assert "D4" in moves_b28[0]
+            assert "pass" not in moves_b28[1].lower()
+            assert "A1" not in moves_b28[1] and "T19" not in moves_b28[1]
+            assert wr_b28 != "B —" and lead_b28 != "—"
+
+            page.locator("#chk-ownership").check()
+            time.sleep(0.3)
+            page.screenshot(path=str(SCRATCH_DIR / "webgo_b28_19x19_dark.png"), full_page=True)
+
+            # 4. Game Over WIN/LOSS card (Resign + 9x9 double-pass) & Mobile 390px overflow check
+            print("[4/4] Testing Resign & Scored Game Over WIN/LOSS cards + 390px mobile viewport ...")
+            page.locator("#btn-resign").click()
+            page.wait_for_selector("#banner-gameover.visible", timeout=5000)
+            r_head = page.locator("#go-headline").inner_text()
+            r_b = page.locator("#go-black-badge").inner_text().strip()
+            r_w = page.locator("#go-white-badge").inner_text().strip()
+            slot_b = page.locator("#outcome-black").inner_text().strip()
+            slot_w = page.locator("#outcome-white").inner_text().strip()
+            print(f"  Resign card: headline={r_head!r}, badges=({r_b},{r_w}), slots=({slot_b},{slot_w})")
+            assert r_head == "White Wins by Resignation" and r_b == "LOSS" and r_w == "WIN"
+            assert slot_b == "LOSS" and slot_w == "WIN"
+
+            # Scored 9x9 Human vs Human double-pass
+            page.locator("#size-9").click()
+            page.locator("#select-black").select_option("human")
+            page.locator("#select-white").select_option("human")
+            page.locator("#btn-start").click()
+            wait_for_human_turn(page, 81, timeout_s=20)
+            page.locator("#goban-container svg [data-coord='E5']").click()
+            wait_for_move_count(page, 1, timeout_s=10)
+            page.locator("#goban-container svg [data-coord='D4']").click()
+            wait_for_move_count(page, 2, timeout_s=10)
+            page.locator("#btn-pass").click()
+            wait_for_move_count(page, 3, timeout_s=10)
+            page.locator("#btn-pass").click()
+            page.wait_for_selector("#banner-gameover.visible", timeout=10000)
+            s_head = page.locator("#go-headline").inner_text()
+            s_b = page.locator("#go-black-badge").inner_text().strip()
+            s_w = page.locator("#go-white-badge").inner_text().strip()
+            print(f"  Scored 9x9 card: headline={s_head!r}, badges=({s_b},{s_w})")
+            assert s_b == "LOSS" and s_w == "WIN" and "White Wins" in s_head
+            page.screenshot(path=str(SCRATCH_DIR / "webgo_gameover_dark.png"), full_page=True)
+
+            # Mobile 390px viewport check on 19x19
+            page.locator("#size-19").click()
+            page.locator("#select-black").select_option("human")
+            page.locator("#select-white").select_option("human")
+            page.locator("#btn-start").click()
+            wait_for_human_turn(page, 361, timeout_s=20)
+            page.locator("#goban-container svg [data-coord='Q16']").click()
+            wait_for_move_count(page, 1, timeout_s=10)
+            page.set_viewport_size({"width": 390, "height": 844})
+            time.sleep(0.35)
+            overflow = page.evaluate(
+                "() => document.documentElement.scrollWidth > window.innerWidth + 1"
+            )
+            page.screenshot(path=str(SCRATCH_DIR / "webgo_mobile_dark.png"), full_page=True)
+            assert not overflow, "Horizontal overflow detected on 390px mobile viewport!"
+
+            browser.close()
+    finally:
+        httpd.shutdown()
+
+    if page_errors:
+        print("PAGE ERRORS:", *page_errors, sep="\n  ")
+        sys.exit(1)
+    if console_errors:
+        print("CONSOLE ERRORS:", *console_errors, sep="\n  ")
+        sys.exit(1)
+
+    print("ALL WEB GO PLAYWRIGHT E2E CHECKS PASSED WITH ZERO ERRORS!")
+    print(f"Screenshots saved to {SCRATCH_DIR}")
+
+
+if __name__ == "__main__":
+    main()
