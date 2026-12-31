@@ -25,7 +25,7 @@ const B28_URLS = {
 };
 
 const MINI_AZGO_11_URLS = {
-  fp32: new URL("../models/mini_azgo_11x11_small.onnx?v=5", import.meta.url).href,
+  fp32: new URL("../models/mini_azgo_11x11_small.onnx?v=6", import.meta.url).href,
 };
 
 export class KataGoPlayer {
@@ -303,7 +303,7 @@ export const miniAzgo11SmallDescriptor = {
   category: "azgo-nn",
   badge: "1.9 MB",
   description:
-    "Custom-trained 6-block 64-channel AlphaZero/KataGo ResNet v5 (2,815 self-play games, 28.30M evals; +89 Elo vs v4, 20–0 / 100% vs GNU Go L10 @ 128 sims). Bundled locally — instant load.",
+    "Custom-trained 6-block 64-channel AlphaZero/KataGo ResNet v6 (3,795 self-play games, 39.48M evals; +191 Elo vs v5, 20–0 / 100% vs GNU Go L10 @ 128 sims). Bundled locally — instant load.",
   supportedBoardSizes: [11],
   defaultKomi: 7.5,
   settingsSchema: [
