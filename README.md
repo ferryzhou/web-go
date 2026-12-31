@@ -23,7 +23,7 @@ All built-in KataGo models are **MIT-licensed** weights streamed on demand and c
 | **KataGo b10c128 (Fast)** *(default)* | `kata1-b10c128` (`fp16` / `int8`) | 5.8 MB / 3.2 MB | `gobanlens` | 7×7–19×19 | Fast download, smooth 19×19 play on CPU or WebGPU |
 | **KataGo b12c192 Super-Brain (Strong)** | `superbrain_b12c192` (`fp16` / `int8`) | 12.0 MB / 6.1 MB | `gobanlens` | 7×7–19×19 | Distilled from `b28c512nbt` (200 visits) across 9×9–19×19 |
 | **KataGo b28c512nbt (Pro Flagship)** | `kata1-b28c512nbt` (`uint8` / `fp16`) | 71.7 MB / 140.2 MB | `kaya` | 7×7–19×19 | Official 28-block 512-channel KataGo (~14,040 Elo); WebGPU recommended for multi-visit search |
-| **Mini-AZGo 11×11 (b6c64)** | `models/mini_azgo_11x11_small.onnx` (`fp32`) | 1.9 MB | `azgo` | 11×11 | Custom-trained 6-block 64-channel AlphaZero/KataGo ResNet (80% vs GNU Go L10 at 128 sims). Bundled locally — instant load |
+| **Mini-AZGo 11×11 (b6c64)** | `models/mini_azgo_11x11_small.onnx` (`fp32`) | 1.9 MB | `azgo` | 11×11 | Custom-trained 6-block 64-channel AlphaZero/KataGo ResNet v2 (860 self-play games, 7.64M evals; 85% vs GNU Go L10 @ 128 sims, 90% @ 64 sims, +191 Elo vs v1). Bundled locally — instant load |
 | **Custom ONNX (.onnx file)** | Local user file | — | auto-detected | 7×7–19×19 | Load any local KataGo (`gobanlens` / `kaya`) or `mini-alphazero-go` (`azgo`) ONNX model for Black or White |
 
 ## Architecture
