@@ -132,6 +132,22 @@ function detectInputDtype(session, schema) {
   return "float32";
 }
 
+function detectAzgoPlanes(session) {
+  try {
+    const meta = session.handler?.inputMetadata;
+    if (Array.isArray(meta)) {
+      const hit = meta.find((m) => m.name === SCHEMA_IO.azgo.binName || m.name === session.inputNames?.[0]);
+      const dims = hit?.dimensions || hit?.shape;
+      if (Array.isArray(dims) && Number.isInteger(dims[1]) && dims[1] > 0) {
+        return dims[1];
+      }
+    }
+  } catch {
+    // Fallback to default
+  }
+  return AZGO_FEATURE_PLANES;
+}
+
 async function getOrt() {
   if (!ortPromise) {
     ortPromise = (async () => {
@@ -261,14 +277,14 @@ async function detectWebGpu() {
   }
 }
 
-async function testSessionRun(ort, session, schema, inputDtype) {
+async function testSessionRun(ort, session, schema, inputDtype, azgoPlanes = AZGO_FEATURE_PLANES) {
   const io = SCHEMA_IO[schema];
   if (schema === "azgo") {
     const n = 11;
     const fT = makeFloatTensor(
       ort,
-      new Float32Array(AZGO_FEATURE_PLANES * n * n),
-      [1, AZGO_FEATURE_PLANES, n, n],
+      new Float32Array(azgoPlanes * n * n),
+      [1, azgoPlanes, n, n],
       inputDtype
     );
     let out;
@@ -334,6 +350,7 @@ async function ensureSession({ requestId, modelKey, modelUrl, modelBytes, prefer
   let backend = "WASM CPU";
   let schema = "gobanlens";
   let inputDtype = "float32";
+  let azgoPlanes = AZGO_FEATURE_PLANES;
 
   if (preferWebGpu && (await detectWebGpu())) {
     try {
@@ -343,7 +360,8 @@ async function ensureSession({ requestId, modelKey, modelUrl, modelBytes, prefer
       });
       schema = detectModelSchema(session.inputNames || [], session.outputNames || []);
       inputDtype = detectInputDtype(session, schema);
-      await testSessionRun(ort, session, schema, inputDtype);
+      azgoPlanes = schema === "azgo" ? detectAzgoPlanes(session) : AZGO_FEATURE_PLANES;
+      await testSessionRun(ort, session, schema, inputDtype, azgoPlanes);
       backend = "WebGPU";
     } catch {
       try {
@@ -360,10 +378,11 @@ async function ensureSession({ requestId, modelKey, modelUrl, modelBytes, prefer
     });
     schema = detectModelSchema(session.inputNames || [], session.outputNames || []);
     inputDtype = detectInputDtype(session, schema);
+    azgoPlanes = schema === "azgo" ? detectAzgoPlanes(session) : AZGO_FEATURE_PLANES;
     backend = "WASM CPU";
   }
 
-  const entry = { session, backend, schema, inputDtype, ort };
+  const entry = { session, backend, schema, inputDtype, azgoPlanes, ort };
   sessionCache.set(modelKey, entry);
   return entry;
 }
@@ -374,17 +393,18 @@ async function evalAzgoBatch(entry, boards) {
   const B = boards.length;
   const n = boards[0].boardSize;
   const nc = n * n;
-  const spSize = AZGO_FEATURE_PLANES * nc;
+  const numPlanes = entry.azgoPlanes || AZGO_FEATURE_PLANES;
+  const spSize = numPlanes * nc;
 
   const flatFeats = new Float32Array(B * spSize);
   for (let i = 0; i < B; i++) {
-    flatFeats.set(encodeAzgoFeatures(boards[i]), i * spSize);
+    flatFeats.set(encodeAzgoFeatures(boards[i], numPlanes), i * spSize);
   }
 
   const featTensor = makeFloatTensor(
     ort,
     flatFeats,
-    [B, AZGO_FEATURE_PLANES, n, n],
+    [B, numPlanes, n, n],
     inputDtype
   );
   let outputs;

@@ -383,7 +383,7 @@ test("11x11 GoBoard GTP coordinates, captures, simple ko, and SGF export work cl
   assert.ok(sgf.includes("KM[7.5]"));
 });
 
-test("encodeAzgoFeatures covers all 17 planes accurately including liberty buckets, ko, history, pass, and legal mask", () => {
+test("encodeAzgoFeatures covers all 23 planes accurately and stays 17-plane compatible", () => {
   const b = new GoBoard(11, 7.5);
   const nc = 121;
   // Build a simple ko plus a 2-liberty group and a 3+-liberty stone
@@ -397,7 +397,12 @@ test("encodeAzgoFeatures covers all 17 planes accurately including liberty bucke
     assert.equal(b.play(r * 11 + c), true);
   }
   const f = encodeAzgoFeatures(b);
+  assert.equal(AZGO_FEATURE_PLANES, 23);
   assert.equal(f.length, AZGO_FEATURE_PLANES * nc);
+  // 17-plane backward compatibility
+  const f17 = encodeAzgoFeatures(b, 17);
+  assert.equal(f17.length, 17 * nc);
+  assert.deepEqual(f17, f.subarray(0, 17 * nc));
 
   // Plane 0: self (BLACK), Plane 1: opp (WHITE), Plane 2: empty
   assert.equal(f[0 * nc + (0 * 11 + 1)], 1.0);
@@ -407,21 +412,23 @@ test("encodeAzgoFeatures covers all 17 planes accurately including liberty bucke
   // Liberty buckets:
   // W@(1,1) has 1 lib -> (1,2) -> opp 1 lib (plane 6)
   assert.equal(f[6 * nc + (1 * 11 + 1)], 1.0);
-  // B@(0,1) has 2 libs (0,0) and (1,1)? No, (1,1) occupied by W -> 1 lib (0,0)!
+  // B@(0,1) has 1 lib (0,0) -> self 1 lib (plane 3)
   assert.equal(f[3 * nc + (0 * 11 + 1)], 1.0);
   // B@(1,0) has 2 libs (0,0) and (2,0) -> self 2 libs (plane 4)
   assert.equal(f[4 * nc + (1 * 11 + 0)], 1.0);
   // W@(0,2) has 2 libs (0,3) and (1,2) -> opp 2 libs (plane 7)
   assert.equal(f[7 * nc + (0 * 11 + 2)], 1.0);
-  // W@(1,3) has 3 libs (0,3), (1,4), (2,3) -> opp 3+ libs (plane 8)
+  // W@(1,3) has 4 libs (0,3), (1,4), (2,3), and vacated ko point (1,2) -> opp 3+ (8), NOT strictly 3 (18)
   assert.equal(f[8 * nc + (1 * 11 + 3)], 1.0);
+  assert.equal(f[18 * nc + (1 * 11 + 3)], 0.0);
 
-  // Play a B stone with 3+ libs on a separate position check
+  // Play a B stone with 4 libs on a separate position check
   const b3 = b.clone();
   assert.equal(b3.play(5 * 11 + 5), true); // B center (4 libs)
   assert.equal(b3.play(121), true); // W pass -> B to play
   const f3 = encodeAzgoFeatures(b3);
   assert.equal(f3[5 * nc + (5 * 11 + 5)], 1.0); // self 3+ libs
+  assert.equal(f3[17 * nc + (5 * 11 + 5)], 0.0); // NOT strictly 3 libs
   // Plane 14: previous move was PASS
   assert.equal(f3[14 * nc], 1.0);
   assert.equal(f3[14 * nc + nc - 1], 1.0);
@@ -441,6 +448,45 @@ test("encodeAzgoFeatures covers all 17 planes accurately including liberty bucke
   assert.equal(f[16 * nc + (1 * 11 + 2)], 0.0);
   assert.equal(f[16 * nc + (1 * 11 + 1)], 0.0);
   assert.equal(f[16 * nc + (5 * 11 + 5)], 1.0);
+
+  // Planes 17 & 18: strictly 3-lib edge stones vs 4-lib center stones
+  const bLib = new GoBoard(11, 7.5);
+  assert.equal(bLib.play(0 * 11 + 1), true); // B edge (3 libs)
+  assert.equal(bLib.play(2 * 11 + 2), true); // W center (4 libs)
+  assert.equal(bLib.play(5 * 11 + 5), true); // B center (4 libs)
+  assert.equal(bLib.play(10 * 11 + 5), true); // W edge (3 libs)
+  const fLib = encodeAzgoFeatures(bLib); // B to play
+  assert.equal(fLib[17 * nc + (0 * 11 + 1)], 1.0);
+  assert.equal(fLib[17 * nc + (5 * 11 + 5)], 0.0);
+  assert.equal(fLib[18 * nc + (10 * 11 + 5)], 1.0);
+  assert.equal(fLib[18 * nc + (2 * 11 + 2)], 0.0);
+
+  // Planes 19 & 20: working diagonal ladder on 11x11 (W@(5,5), B@(4,5),(5,4),(4,6); B@(6,5) captures)
+  const bLad = new GoBoard(11, 7.5);
+  assert.equal(bLad.play(4 * 11 + 5), true); // B
+  assert.equal(bLad.play(5 * 11 + 5), true); // W
+  assert.equal(bLad.play(5 * 11 + 4), true); // B
+  assert.equal(bLad.play(121), true); // W pass
+  assert.equal(bLad.play(4 * 11 + 6), true); // B
+  assert.equal(bLad.play(121), true); // W pass -> B to play
+  const fLad = encodeAzgoFeatures(bLad);
+  assert.equal(fLad[19 * nc + (5 * 11 + 5)], 1.0);
+  assert.equal(fLad[20 * nc + (6 * 11 + 5)], 1.0);
+  assert.equal(fLad[20 * nc + (5 * 11 + 6)], 0.0);
+
+  // Planes 21 & 22: Tromp-Taylor area matching computeScoreAndOwnership()
+  const bTt = new GoBoard(5, 0.5);
+  const nc5 = 25;
+  for (let c = 0; c < 5; c++) {
+    assert.equal(bTt.play(1 * 5 + c), true); // B row 1
+    assert.equal(bTt.play(3 * 5 + c), true); // W row 3
+  }
+  const fTt = encodeAzgoFeatures(bTt); // B to play
+  const { ownership } = bTt.computeScoreAndOwnership();
+  for (let i = 0; i < nc5; i++) {
+    assert.equal(fTt[21 * nc5 + i], ownership[i] === 1 ? 1.0 : 0.0);
+    assert.equal(fTt[22 * nc5 + i], ownership[i] === -1 ? 1.0 : 0.0);
+  }
 });
 
 test("isAzgoSchema and decodeAzgoOutputs handle batched 11x11 tensors with no Y-flip", () => {

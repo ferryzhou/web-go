@@ -1,12 +1,13 @@
 /**
- * Exact 17-plane feature encoder and output decoder for mini-alphazero-go ONNX models.
+ * Exact 23-plane feature encoder (17-plane backward-compatible) and output decoder for mini-alphazero-go ONNX models.
  * Mirrors cpp/go_board.hpp:extract_features() and azgo/model.py:AlphaZeroNet.forward().
  * Zero DOM dependencies — runs identically in browsers, Web Workers, and Node.js.
  */
 
 import { BLACK, EMPTY, MAX_CELLS, getNeighbors, opponent } from "./go_board.js";
+import { analyzeLadders } from "./katago_features.js";
 
-export const AZGO_FEATURE_PLANES = 17;
+export const AZGO_FEATURE_PLANES = 23;
 
 // Module-local scratch buffers (must NOT share with go_board.js because board.isLegal() uses those).
 const _stoneVisited = new Uint8Array(MAX_CELLS);
@@ -24,8 +25,8 @@ export function isAzgoSchema(inputNames = [], outputNames = []) {
 }
 
 /**
- * Extract 17 binary feature planes of shape (17, N, N) in bottom-up row order (r=0 is row 1)
- * from `board.toPlay`'s perspective:
+ * Extract 23 (or legacy 17) binary feature planes of shape (numPlanes, N, N) in bottom-up row order
+ * (r=0 is row 1) from `board.toPlay`'s perspective:
  *   0: self stones
  *   1: opp stones
  *   2: empty
@@ -40,12 +41,18 @@ export function isAzgoSchema(inputNames = [], outputNames = []) {
  *  14: constant 1.0 if previous move was PASS else 0.0
  *  15: constant 1.0 if toPlay == BLACK else 0.0
  *  16: legal on-board move mask for toPlay
+ *  17: self groups with strictly 3 liberties (when numPlanes >= 19)
+ *  18: opp groups with strictly 3 liberties (when numPlanes >= 19)
+ *  19: exact ladder-captured stones (when numPlanes >= 21)
+ *  20: working ladder-capture moves for toPlay (when numPlanes >= 21)
+ *  21: current Tromp-Taylor area owned by self (when numPlanes >= 23)
+ *  22: current Tromp-Taylor area owned by opp (when numPlanes >= 23)
  */
-export function encodeAzgoFeatures(board) {
+export function encodeAzgoFeatures(board, numPlanes = AZGO_FEATURE_PLANES) {
   const n = board.boardSize;
   const nc = n * n;
   const grid = board.grid;
-  const out = new Float32Array(AZGO_FEATURE_PLANES * nc);
+  const out = new Float32Array(numPlanes * nc);
 
   const selfC = board.toPlay;
   const oppC = opponent(selfC);
@@ -66,6 +73,7 @@ export function encodeAzgoFeatures(board) {
   _stoneVisited.fill(0, 0, nc);
   _libStamp.fill(0, 0, nc);
   let curStamp = 1;
+  let has1Or2Lib = false;
 
   for (let i = 0; i < nc; i++) {
     const color = grid[i];
@@ -98,11 +106,20 @@ export function encodeAzgoFeatures(board) {
     }
     curStamp++;
 
+    if (libs === 1 || libs === 2) has1Or2Lib = true;
+
     const planeOffset = libs === 1 ? 0 : libs === 2 ? 1 : 2;
     const basePlane = color === selfC ? 3 : 6;
     const dst = (basePlane + planeOffset) * nc;
     for (let k = 0; k < gcount; k++) {
       out[dst + _group[k]] = 1.0;
+    }
+    // Planes 17 & 18: strictly 3 liberties (keeps planes 5 & 8 as 3+)
+    if (numPlanes >= 19 && libs === 3) {
+      const dst3 = (color === selfC ? 17 : 18) * nc;
+      for (let k = 0; k < gcount; k++) {
+        out[dst3 + _group[k]] = 1.0;
+      }
     }
   }
 
@@ -134,6 +151,30 @@ export function encodeAzgoFeatures(board) {
     const pLeg = 16 * nc;
     for (let i = 0; i < nc; i++) {
       if (board.isLegal(i)) out[pLeg + i] = 1.0;
+    }
+  }
+
+  // Planes 19 & 20: exact ladder stones & working ladder-capture moves
+  if (numPlanes >= 21 && has1Or2Lib) {
+    const { ladderStones, workingMoves } = analyzeLadders(grid, n, selfC);
+    const pLad = 19 * nc;
+    const pWm = 20 * nc;
+    for (let i = 0; i < nc; i++) {
+      if (ladderStones[i]) out[pLad + i] = 1.0;
+      if (workingMoves[i]) out[pWm + i] = 1.0;
+    }
+  }
+
+  // Planes 21 & 22: current Tromp-Taylor area (self = 21, opp = 22)
+  if (numPlanes >= 23) {
+    const { ownership } = board.computeScoreAndOwnership();
+    const selfSign = selfC === BLACK ? 1 : -1;
+    const pTtSelf = 21 * nc;
+    const pTtOpp = 22 * nc;
+    for (let i = 0; i < nc; i++) {
+      const o = ownership[i] * selfSign;
+      if (o > 0) out[pTtSelf + i] = 1.0;
+      else if (o < 0) out[pTtOpp + i] = 1.0;
     }
   }
 
