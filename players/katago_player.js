@@ -5,7 +5,7 @@
  * schemas, plus user-supplied local .onnx files.
  */
 
-import { BLACK } from "../core/go_board.js";
+import { BLACK, WHITE } from "../core/go_board.js";
 import { sharedAiWorker } from "./worker_client.js";
 
 const B10_URLS = {
@@ -184,7 +184,11 @@ export class KataGoPlayer {
     };
 
     if (this.config.autoResign !== "off") {
-      const minMoves = n >= 19 ? 60 : n >= 13 ? 35 : n >= 11 ? 26 : n >= 9 ? 20 : 12;
+      const baseMinMoves = n >= 19 ? 60 : n >= 13 ? 35 : n >= 11 ? 26 : n >= 9 ? 20 : 12;
+      const minMoves =
+        (snapshot.handicap || 0) >= 2 && this.color === WHITE
+          ? baseMinMoves + Math.round(baseMinMoves * 1.5)
+          : baseMinMoves;
       const aiWinrate = this.color === BLACK ? res.blackWinrate : 1.0 - res.blackWinrate;
       const aiLead =
         res.blackScoreLead == null

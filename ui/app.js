@@ -5,7 +5,7 @@
  * Strict separation: this module never imports ONNX Runtime, MCTS, or feature encoders.
  */
 
-import { BLACK, WHITE, GoBoard, actionToGtp } from "../core/go_board.js";
+import { BLACK, WHITE, GoBoard, actionToGtp, maxHandicapForBoardSize } from "../core/go_board.js";
 import { GameController } from "../core/game_controller.js";
 import { QUICK_PRESETS, createDefaultPositionEvaluator, createDefaultRegistry } from "../players/register_players.js";
 import { AnalysisView } from "./analysis_view.js";
@@ -57,6 +57,7 @@ const customModels = {
 
 let pendingBoardSize = 19;
 let pendingKomi = 7.5;
+let pendingHandicap = 0;
 let pendingSpecs = {
   [BLACK]: { id: "human", config: {} },
   [WHITE]: { id: "katago-b10c128", config: { sims: 8, precision: "fp16", temperature: 0.0 } },
@@ -139,6 +140,7 @@ function renderPresets() {
     btn.textContent = preset.label;
     btn.addEventListener("click", async () => {
       pendingBoardSize = preset.boardSize;
+      pendingHandicap = preset.handicap || 0;
       pendingKomi = preset.komi;
       pendingSpecs = {
         [BLACK]: { id: preset.black.id, config: { ...preset.black.config } },
@@ -163,8 +165,14 @@ function renderBoardSizeButtons() {
     btn.textContent = `${size}×${size}`;
     btn.addEventListener("click", () => {
       pendingBoardSize = size;
-      pendingKomi = 7.5;
       ensureCompatibleSpecs();
+      const maxH = maxHandicapForBoardSize(size);
+      if (!isPendingHumanVsAi() || maxH < 2) {
+        pendingHandicap = 0;
+      } else if (pendingHandicap > maxH) {
+        pendingHandicap = maxH;
+      }
+      pendingKomi = pendingHandicap >= 2 ? 0.5 : 7.5;
       syncSetupControls();
     });
     seg.appendChild(btn);
@@ -286,11 +294,80 @@ function renderPlayerSelect(color) {
   }
 }
 
+function isPendingHumanVsAi() {
+  const bHuman = Boolean(registry.get(pendingSpecs[BLACK]?.id)?.isHuman);
+  const wHuman = Boolean(registry.get(pendingSpecs[WHITE]?.id)?.isHuman);
+  return bHuman !== wHuman;
+}
+
+function renderHandicapControl() {
+  const sel = el("handicap-select");
+  const hint = el("handicap-hint");
+  if (!sel || !hint) return;
+
+  const isHva = isPendingHumanVsAi();
+  const maxH = maxHandicapForBoardSize(pendingBoardSize);
+  sel.innerHTML = "";
+
+  if (!isHva) {
+    sel.disabled = true;
+    sel.title = "Handicap is available for Human vs AI matches";
+    const opt = document.createElement("option");
+    opt.value = "0";
+    opt.textContent = "None (Human vs AI only)";
+    sel.appendChild(opt);
+    sel.value = "0";
+    hint.style.display = "none";
+    hint.textContent = "";
+    return;
+  }
+
+  sel.disabled = false;
+  sel.title = "";
+  const optNone = document.createElement("option");
+  optNone.value = "0";
+  optNone.textContent = "None (Even)";
+  sel.appendChild(optNone);
+  for (let h = 2; h <= maxH; h++) {
+    const opt = document.createElement("option");
+    opt.value = String(h);
+    opt.textContent = `${h} stones`;
+    sel.appendChild(opt);
+  }
+
+  if (pendingHandicap < 2) pendingHandicap = 0;
+  else if (pendingHandicap > maxH) pendingHandicap = maxH;
+  sel.value = String(pendingHandicap);
+
+  if (pendingHandicap >= 2) {
+    const blackIsHuman = Boolean(registry.get(pendingSpecs[BLACK]?.id)?.isHuman);
+    hint.textContent = blackIsHuman
+      ? `You (Black) receive ${pendingHandicap} handicap stones · AI (White) moves first.`
+      : `AI (Black) receives ${pendingHandicap} handicap stones · You (White) move first.`;
+    hint.style.display = "block";
+  } else {
+    hint.style.display = "none";
+    hint.textContent = "";
+  }
+}
+
+function syncHandicapAfterPlayerChange() {
+  if (!isPendingHumanVsAi() && pendingHandicap >= 2) {
+    pendingHandicap = 0;
+    if (pendingKomi === 0.5) {
+      pendingKomi = 7.5;
+      el("komi-input").value = String(pendingKomi);
+    }
+  }
+  renderHandicapControl();
+}
+
 function syncSetupControls() {
   renderBoardSizeButtons();
   el("komi-input").value = String(pendingKomi);
   renderPlayerSelect(BLACK);
   renderPlayerSelect(WHITE);
+  renderHandicapControl();
 }
 
 async function startNewGame() {
@@ -298,6 +375,7 @@ async function startNewGame() {
   await controller.newGame({
     boardSize: pendingBoardSize,
     komi: pendingKomi,
+    handicap: isPendingHumanVsAi() ? pendingHandicap : 0,
     blackSpec: pendingSpecs[BLACK],
     whiteSpec: pendingSpecs[WHITE],
     autoStart: true,
@@ -323,7 +401,10 @@ function renderMoveHistory(st, shownPly) {
     const empty = document.createElement("div");
     empty.className = "empty-note";
     empty.style.gridColumn = "1 / -1";
-    empty.textContent = "No moves yet.";
+    empty.textContent =
+      (st.snapshot.handicap || 0) >= 2
+        ? `${st.snapshot.handicap} handicap stones placed. Waiting for White's first move.`
+        : "No moves yet.";
     grid.appendChild(empty);
     return;
   }
@@ -413,8 +494,9 @@ function renderGameOverCard(ri) {
     el("go-black-score").textContent = ri.loser === BLACK ? "Resigned" : "—";
     el("go-white-score").textContent = ri.loser === WHITE ? "Resigned" : "—";
   } else {
+    const hPrefix = (ri.handicap || 0) >= 2 ? `H${ri.handicap}, ` : "";
     el("go-black-score").textContent = `${ri.blackScore.toFixed(1)} pts`;
-    el("go-white-score").textContent = `${ri.whiteScore.toFixed(1)} pts (komi ${ri.komi})`;
+    el("go-white-score").textContent = `${ri.whiteScore.toFixed(1)} pts (${hPrefix}komi ${ri.komi})`;
   }
 
   applyOutcomePill(el("go-black-badge"), bOutcome);
@@ -428,9 +510,10 @@ function renderScoringCard(st) {
   const absDiff = Math.abs(diff);
   const diffStr = Number.isInteger(absDiff) ? String(absDiff) : absDiff.toFixed(1);
   const code = sc.winner === 0 ? "0" : `${sc.winner === BLACK ? "B" : "W"}+${diffStr}`;
+  const hPrefix = (st.snapshot.handicap || 0) >= 2 ? `H${st.snapshot.handicap}, ` : "";
   el("scoring-lead-code").textContent = meta.estimating ? "…" : code;
   el("scoring-black-score").textContent = `${sc.blackScore.toFixed(1)} pts`;
-  el("scoring-white-score").textContent = `${sc.whiteScore.toFixed(1)} pts (komi ${st.snapshot.komi})`;
+  el("scoring-white-score").textContent = `${sc.whiteScore.toFixed(1)} pts (${hPrefix}komi ${st.snapshot.komi})`;
 
   const deadCount = (sc.deadBlackCount || 0) + (sc.deadWhiteCount || 0);
   if (meta.estimating) {
@@ -478,10 +561,11 @@ function renderState(st) {
       ri.reason !== "resign" && ri.deadStonesCount > 0
         ? ` · ${ri.deadStonesCount} dead removed`
         : "";
+    const hPrefix = (ri.handicap || 0) >= 2 ? `H${ri.handicap}, ` : "";
     sec.textContent =
       ri.reason === "resign"
         ? `${ri.loserColorName} (${ri.loserName}) resigned`
-        : `Black ${ri.blackScore.toFixed(1)} · White ${ri.whiteScore.toFixed(1)} (komi ${ri.komi})${deadNote}`;
+        : `Black ${ri.blackScore.toFixed(1)} · White ${ri.whiteScore.toFixed(1)} (${hPrefix}komi ${ri.komi})${deadNote}`;
     el("turn-spinner").style.display = "none";
     el("download-progress-wrap").style.display = "none";
   } else if (isScoring) {
@@ -502,10 +586,11 @@ function renderState(st) {
       el("download-progress-wrap").style.display = "none";
     }
   } else {
+    const hTag = (shownSnap.handicap || 0) >= 2 ? `H${shownSnap.handicap} · ` : "";
     chip.className = `stone-chip ${shownSnap.toPlay === BLACK ? "black" : "white"}`;
     if (isReviewing) {
       primary.textContent = `Reviewing move ${shownPly} / ${livePly}`;
-      sec.textContent = shownSnap.toPlay === BLACK ? "Black to play" : "White to play";
+      sec.textContent = `${hTag}${shownSnap.toPlay === BLACK ? "Black to play" : "White to play"}`;
       el("turn-spinner").style.display = "none";
       el("download-progress-wrap").style.display = "none";
     } else if (st.status === "idle") {
@@ -522,18 +607,18 @@ function renderState(st) {
       renderThinkingBanner(st.thinking);
     } else if (st.status === "paused") {
       primary.textContent = `Paused · ${shownSnap.toPlay === BLACK ? "Black" : "White"} to play`;
-      sec.textContent = `Move ${shownSnap.moveCount} · ${st.activePlayerName}`;
+      sec.textContent = `${hTag}Move ${shownSnap.moveCount} · ${st.activePlayerName}`;
       el("turn-spinner").style.display = "none";
       el("download-progress-wrap").style.display = "none";
     } else {
       primary.textContent = `${shownSnap.toPlay === BLACK ? "Black" : "White"} to play`;
       if (shownSnap.consecutivePasses === 1) {
         const passer = shownSnap.toPlay === BLACK ? "White" : "Black";
-        sec.textContent = `${passer} passed · Play or click Pass to end & score`;
+        sec.textContent = `${hTag}${passer} passed · Play or click Pass to end & score`;
       } else {
         sec.textContent = st.isHumanTurn
-          ? `Your turn · Move ${shownSnap.moveCount + 1}`
-          : `${st.activePlayerName} · Move ${shownSnap.moveCount + 1}`;
+          ? `${hTag}Your turn · Move ${shownSnap.moveCount + 1}`
+          : `${hTag}${st.activePlayerName} · Move ${shownSnap.moveCount + 1}`;
       }
       el("turn-spinner").style.display = "none";
       el("download-progress-wrap").style.display = "none";
@@ -617,12 +702,27 @@ function wireEvents() {
     const id = ev.target.value;
     pendingSpecs[BLACK] = { id, config: registry.defaultConfig(id) };
     renderPlayerSelect(BLACK);
+    syncHandicapAfterPlayerChange();
   });
 
   el("select-white").addEventListener("change", (ev) => {
     const id = ev.target.value;
     pendingSpecs[WHITE] = { id, config: registry.defaultConfig(id) };
     renderPlayerSelect(WHITE);
+    syncHandicapAfterPlayerChange();
+  });
+
+  el("handicap-select").addEventListener("change", (ev) => {
+    const prevH = pendingHandicap;
+    pendingHandicap = Number(ev.target.value) || 0;
+    if (prevH < 2 && pendingHandicap >= 2 && pendingKomi === 7.5) {
+      pendingKomi = 0.5;
+      el("komi-input").value = String(pendingKomi);
+    } else if (prevH >= 2 && pendingHandicap < 2 && pendingKomi === 0.5) {
+      pendingKomi = 7.5;
+      el("komi-input").value = String(pendingKomi);
+    }
+    renderHandicapControl();
   });
 
   el("komi-input").addEventListener("change", (ev) => {
@@ -670,12 +770,13 @@ function wireEvents() {
   el("btn-export-sgf").addEventListener("click", () => {
     const st = controller.getState();
     const n = st.snapshot.boardSize;
+    const h = st.snapshot.handicap || 0;
     const sgf = controller.exportSgf();
     const blob = new Blob([sgf], { type: "application/x-go-sgf" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `web-go-${n}x${n}.sgf`;
+    a.download = `web-go-${n}x${n}${h >= 2 ? `-H${h}` : ""}.sgf`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -755,16 +856,29 @@ function wireEvents() {
 
 function applyUrlPreset() {
   try {
-    const presetId = new URLSearchParams(window.location.search).get("preset");
-    if (!presetId) return;
-    const preset = QUICK_PRESETS.find((p) => p.id === presetId);
-    if (!preset) return;
-    pendingBoardSize = preset.boardSize;
-    pendingKomi = preset.komi;
-    pendingSpecs = {
-      [BLACK]: { id: preset.black.id, config: { ...preset.black.config } },
-      [WHITE]: { id: preset.white.id, config: { ...preset.white.config } },
-    };
+    const params = new URLSearchParams(window.location.search);
+    const presetId = params.get("preset");
+    if (presetId) {
+      const preset = QUICK_PRESETS.find((p) => p.id === presetId);
+      if (preset) {
+        pendingBoardSize = preset.boardSize;
+        pendingHandicap = preset.handicap || 0;
+        pendingKomi = preset.komi;
+        pendingSpecs = {
+          [BLACK]: { id: preset.black.id, config: { ...preset.black.config } },
+          [WHITE]: { id: preset.white.id, config: { ...preset.white.config } },
+        };
+      }
+    }
+    const handicapParam = params.get("handicap");
+    if (handicapParam !== null && isPendingHumanVsAi()) {
+      const parsed = Math.trunc(Number(handicapParam));
+      const maxH = maxHandicapForBoardSize(pendingBoardSize);
+      if (Number.isFinite(parsed) && parsed >= 2 && maxH >= 2) {
+        pendingHandicap = Math.min(parsed, maxH);
+        if (pendingKomi === 7.5) pendingKomi = 0.5;
+      }
+    }
   } catch {}
 }
 

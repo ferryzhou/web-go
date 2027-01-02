@@ -170,13 +170,73 @@ def main():
             set_theme(page, "light")
             page.screenshot(path=str(SCRATCH_DIR / "webgo_19x19_light.png"), full_page=True)
 
+            # 1b. 19x19 Human (Black) vs KataGo b10c128 (White) 4-stone handicap
+            print("[1b/5] Testing 19x19 Human vs KataGo b10c128 4-stone handicap (White first, undo, SGF, clamping) ...")
+            set_theme(page, "dark")
+            h_opts_19 = page.evaluate(
+                "() => Array.from(document.querySelectorAll('#handicap-select option')).map(o => o.value)"
+            )
+            assert page.locator("#handicap-select").is_enabled(), "#handicap-select must be enabled for Human vs AI"
+            assert h_opts_19 == ["0", "2", "3", "4", "5", "6", "7", "8", "9"], f"Unexpected 19x19 handicap opts: {h_opts_19}"
+            page.locator("#handicap-select").select_option("4")
+            assert page.locator("#komi-input").input_value() == "0.5", "Handicap should auto-adjust komi 7.5 -> 0.5"
+            assert page.locator("#handicap-hint").is_visible(), "#handicap-hint should be visible for H4"
+            page.locator("#cfg-w-sims").select_option("4")
+            page.locator("#btn-start").click()
+
+            wait_for_move_count(page, 1, timeout_s=150)
+            wait_for_human_turn(page, 361, timeout_s=150)
+            b_stones = page.locator("#goban-container svg .layer-stones circle[fill='url(#stone-black-grad)']").count()
+            w_stones = page.locator("#goban-container svg .layer-stones circle[fill='url(#stone-white-grad)']").count()
+            moves_h4 = get_moves(page)
+            print(f"  H4 opening: B_stones={b_stones}, W_stones={w_stones}, moves={moves_h4}")
+            assert b_stones == 4 and w_stones == 1, f"Expected 4B + 1W after AI White move 1, got {b_stones}B + {w_stones}W"
+            assert "○" in moves_h4[0] and "pass" not in moves_h4[0].lower()
+            for h_coord in ("D4", "Q16", "Q4", "D16"):
+                assert f"○ {h_coord}" not in moves_h4[0], f"White move 1 collided with handicap stone {h_coord}: {moves_h4[0]}"
+
+            page.locator("#goban-container svg [data-coord='K10']").click()
+            wait_for_move_count(page, 3, timeout_s=150)
+            wait_for_human_turn(page, 361, timeout_s=60)
+            moves_h4_m3 = get_moves(page)
+            print(f"  H4 after Human K10 + White reply: moves={moves_h4_m3}")
+            assert "K10" in moves_h4_m3[1] and "●" in moves_h4_m3[1]
+            assert "○" in moves_h4_m3[2] and "pass" not in moves_h4_m3[2].lower()
+            page.screenshot(path=str(SCRATCH_DIR / "webgo_handicap_19x19_dark.png"), full_page=True)
+
+            page.locator("#btn-undo").click()
+            time.sleep(0.35)
+            wait_for_human_turn(page, 361, timeout_s=30)
+            assert page.locator("#move-history-grid .hist-chip").count() == 1, "Undo should pop back to move 1 in H4 H-vs-A"
+
+            with page.expect_download() as dl_h4:
+                page.locator("#btn-export-sgf").click()
+            sgf_h4 = Path(dl_h4.value.path()).read_text()
+            assert "HA[4]" in sgf_h4 and "AB[dp][pd][pp][dd]" in sgf_h4 and "KM[0.5]" in sgf_h4 and ";W[" in sgf_h4, (
+                f"Unexpected H4 SGF: {sgf_h4[:240]}"
+            )
+            print(f"  H4 SGF OK: len={len(sgf_h4)}")
+
+            # Verify board-size clamping (9 stones on 19x19 -> 5 stones on 9x9) & komi restoration
+            page.locator("#handicap-select").select_option("9")
+            page.locator("#size-9").click()
+            h_opts_9 = page.evaluate(
+                "() => Array.from(document.querySelectorAll('#handicap-select option')).map(o => o.value)"
+            )
+            assert h_opts_9 == ["0", "2", "3", "4", "5"], f"Unexpected 9x9 handicap opts: {h_opts_9}"
+            assert page.locator("#handicap-select").input_value() == "5", "Expected 9 -> 5 clamp on 9x9"
+            page.locator("#size-19").click()
+            page.locator("#handicap-select").select_option("0")
+            assert page.locator("#komi-input").input_value() == "7.5", "Resetting handicap to 0 should restore komi 0.5 -> 7.5"
+
             # 2. 19x19 KataGo b10c128 vs Super-Brain b12c192 (AI vs AI + Pause/Step/Undo/SGF)
-            print("[2/4] Testing 19x19 b10c128 vs Super-Brain b12c192 + Pause/Step/Undo/SGF ...")
+            print("[2/5] Testing 19x19 b10c128 vs Super-Brain b12c192 + Pause/Step/Undo/SGF ...")
             set_theme(page, "dark")
             page.locator("#select-black").select_option("katago-b10c128")
             page.locator("#cfg-b-sims").select_option("1")
             page.locator("#select-white").select_option("katago-b12c192")
             page.locator("#cfg-w-sims").select_option("1")
+            assert page.locator("#handicap-select").is_disabled(), "#handicap-select must be disabled for AI vs AI"
             page.locator("#btn-start").click()
             wait_for_move_count(page, 2, timeout_s=150)
             page.locator("#btn-pause-resume").click()

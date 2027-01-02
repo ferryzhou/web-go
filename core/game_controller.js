@@ -87,6 +87,7 @@ function buildResultInfo(board, resignedBy, blackName, whiteName, deadStones = n
     deadWhiteCount,
     deadStonesCount,
     komi: board.komi,
+    handicap: board.handicap || 0,
     blackName,
     whiteName,
     winnerColorName,
@@ -185,6 +186,7 @@ export class GameController extends EventTarget {
       resultInfo: this.status === "gameover" ? this.resultInfo : null,
       deadStones: Array.from(this.deadStones),
       scoringMeta: this.status === "scoring" && this.scoringMeta ? { ...this.scoringMeta } : null,
+      handicap: board.handicap || 0,
       score,
       isHumanTurn:
         this.status === "playing" &&
@@ -246,7 +248,7 @@ export class GameController extends EventTarget {
     }
   }
 
-  async newGame({ boardSize, komi, blackSpec, whiteSpec, autoStart = true } = {}) {
+  async newGame({ boardSize, komi, handicap = 0, blackSpec, whiteSpec, autoStart = true } = {}) {
     this._cancelActiveTurn();
     this.lastError = null;
     this.resignedBy = null;
@@ -257,7 +259,7 @@ export class GameController extends EventTarget {
 
     const n = boardSize ?? this.board.boardSize;
     const k = komi ?? this.board.komi;
-    this.board = new GoBoard(n, k);
+    this.board = new GoBoard(n, k, -1, handicap ?? 0);
     this.snapshots = [this.board.toSnapshot()];
     this.analysisHistory = [null];
 

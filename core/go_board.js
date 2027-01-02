@@ -96,6 +96,53 @@ export function hashToHex(hashBigInt) {
   return (hashBigInt & MASK64).toString(16).padStart(16, "0");
 }
 
+export function maxHandicapForBoardSize(boardSize) {
+  const n = Math.trunc(Number(boardSize) || 0);
+  if (n >= 11) return 9;
+  if (n === 9) return 5;
+  if (n === 7) return 4;
+  return 0;
+}
+
+/**
+ * Return standard fixed-handicap star-point stone actions (bottom-up r * n + c) for `boardSize`.
+ * Returns [] when requested handicap < 2 or board size does not support fixed handicap.
+ */
+export function getHandicapPoints(boardSize, handicap) {
+  const n = Math.max(1, Math.min(MAX_N, Math.trunc(Number(boardSize) || 0)));
+  const req = Math.trunc(Number(handicap) || 0);
+  const maxH = maxHandicapForBoardSize(n);
+  if (req < 2 || maxH < 2) return [];
+
+  const h = Math.min(req, maxH);
+  const d = n >= 13 ? 3 : 2;
+  const mid = Math.floor((n - 1) / 2);
+  const hi = n - 1 - d;
+
+  const BL = [d, d];
+  const TR = [hi, hi];
+  const BR = [d, hi];
+  const TL = [hi, d];
+  const C = [mid, mid];
+  const L = [mid, d];
+  const R = [mid, hi];
+  const B = [d, mid];
+  const T = [hi, mid];
+
+  const layouts = {
+    2: [BL, TR],
+    3: [BL, TR, BR],
+    4: [BL, TR, BR, TL],
+    5: [BL, TR, BR, TL, C],
+    6: [BL, TR, BR, TL, L, R],
+    7: [BL, TR, BR, TL, L, R, C],
+    8: [BL, TR, BR, TL, L, R, B, T],
+    9: [BL, TR, BR, TL, L, R, B, T, C],
+  };
+
+  return (layouts[h] || []).map(([r, c]) => r * n + c);
+}
+
 // Reusable scratch buffers (safe because JS is single-threaded per worker/page)
 const _seen16 = new Uint16Array(MAX_CELLS);
 const _visited8 = new Uint8Array(MAX_CELLS);
@@ -103,11 +150,11 @@ const _stack = new Int16Array(MAX_CELLS);
 const _group = new Int16Array(MAX_CELLS);
 
 export class GoBoard {
-  constructor(boardSize = 19, komi = 7.5, maxMoves = -1) {
-    this.reset(boardSize, komi, maxMoves);
+  constructor(boardSize = 19, komi = 7.5, maxMoves = -1, handicap = 0) {
+    this.reset(boardSize, komi, maxMoves, handicap);
   }
 
-  reset(boardSize = 19, komi = 7.5, maxMoves = -1) {
+  reset(boardSize = 19, komi = 7.5, maxMoves = -1, handicap = 0) {
     const n = Math.max(1, Math.min(MAX_N, Math.trunc(boardSize)));
     this.boardSize = n;
     this.numCells = n * n;
@@ -118,14 +165,24 @@ export class GoBoard {
 
     this.grid = new Int8Array(this.numCells);
     this.boardHash = 0n;
-    this.hashHistory = [0n];
-    this.hashSet = new Set([0n]);
+    const hStones = getHandicapPoints(n, handicap);
+    this.handicap = hStones.length;
+    this.handicapStones = hStones;
+    const kBlack = ZOBRIST[BLACK];
+    for (let i = 0; i < hStones.length; i++) {
+      const p = hStones[i];
+      this.grid[p] = BLACK;
+      this.boardHash = (this.boardHash ^ kBlack[p]) & MASK64;
+    }
+
+    this.hashHistory = [this.boardHash];
+    this.hashSet = new Set([this.boardHash]);
     this.lastMoves = new Int16Array([-1, -1, -1, -1]);
     this.moveHistory = []; // Array of { color, action, captured }
     this.recentGrids = []; // [0] = board 1 move ago, [1] = board 2 moves ago
     this.simpleKo = -1;
     this.moveCount = 0;
-    this.toPlay = BLACK;
+    this.toPlay = this.handicap >= 2 ? WHITE : BLACK;
     this.consecutivePasses = 0;
     this.gameOver = false;
     this.capturedByBlack = 0;
@@ -146,6 +203,8 @@ export class GoBoard {
     b.numCells = this.numCells;
     b.komi = this.komi;
     b.maxMoves = this.maxMoves;
+    b.handicap = this.handicap;
+    b.handicapStones = this.handicapStones.slice();
     b.grid = new Int8Array(this.grid);
     b.boardHash = this.boardHash;
     b.hashHistory = this.hashHistory.slice();
@@ -534,6 +593,8 @@ export class GoBoard {
       boardSize: this.boardSize,
       komi: this.komi,
       maxMoves: this.maxMoves,
+      handicap: this.handicap || 0,
+      handicapStones: this.handicapStones ? this.handicapStones.slice() : [],
       grid: Array.from(this.grid),
       boardHashHex: hashToHex(this.boardHash),
       hashHistoryHex: this.hashHistory.map(hashToHex),
@@ -560,6 +621,8 @@ export class GoBoard {
     b.numCells = snap.boardSize * snap.boardSize;
     b.komi = snap.komi;
     b.maxMoves = snap.maxMoves;
+    b.handicapStones = Array.isArray(snap.handicapStones) ? snap.handicapStones.slice() : [];
+    b.handicap = snap.handicap ?? b.handicapStones.length;
     b.grid = Int8Array.from(snap.grid);
     b.boardHash = BigInt("0x" + snap.boardHashHex);
     b.hashHistory = snap.hashHistoryHex.map((h) => BigInt("0x" + h));
@@ -623,6 +686,10 @@ export function exportSgf(board, meta = {}) {
   const parts = [
     `(;GM[1]FF[4]CA[UTF-8]AP[web-go:katago]RU[Tromp-Taylor]SZ[${n}]KM[${board.komi}]DT[${dt}]PB[${pb}]PW[${pw}]`,
   ];
+  if (board.handicap >= 2 && Array.isArray(board.handicapStones) && board.handicapStones.length > 0) {
+    const ab = board.handicapStones.map((p) => `[${actionToSgf(p, n)}]`).join("");
+    parts[0] += `HA[${board.handicap}]AB${ab}`;
+  }
   if (result) parts[0] += `RE[${result}]`;
   for (const m of board.moveHistory) {
     const tag = m.color === BLACK ? "B" : "W";

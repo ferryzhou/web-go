@@ -8,6 +8,7 @@ A **100% client-side, zero-backend Go web application** defaulting to **19×19**
 ## Features
 
 - **19×19 Default** (also supports `13×13`, `11×11`, `9×9`, and `7×7`, standard komi `7.5`, Tromp-Taylor / Chinese rules with 64-bit Zobrist positional superko).
+- **Handicap Support (Human vs AI)** — standard fixed star-point handicap (`2–9` stones on `19×19`/`13×13`/`11×11`, `2–5` on `9×9`, `2–4` on `7×7`), White plays first, auto-adjusts default komi to `0.5`, raises White AI auto-resign threshold, and exports SGF `HA[]`/`AB[]` properties.
 - **Zero Backend** — pure static HTML, Vanilla CSS, and ES-module JavaScript. KataGo models stream directly from Hugging Face with browser Cache API persistence; `Mini-AZGo 11×11` is bundled directly in `models/` for instant offline-ready play.
 - **Strictly Decoupled UI & Player Architecture** — `ui/` interacts solely with `GameController` and the pluggable `GoPlayer` contract (`Human vs AI`, `AI vs AI`, `Human vs Human`).
 - **Multi-Schema ONNX Support** — auto-detects `gobanlens` (`bin_inputs` / `policy_board`), `kaya`/`katago-onnx` (`bin_input` / `policy`, including multi-head policy outputs and pre-tanh ownership), and `azgo` (`features` 17/23-plane / `policy_logits` / `value` / `ownership` / `score`).

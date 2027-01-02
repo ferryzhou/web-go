@@ -11,8 +11,10 @@ import {
   actionToGtp,
   detectDeadStonesFromOwnership,
   exportSgf,
+  getHandicapPoints,
   gtpToAction,
   hashToHex,
+  maxHandicapForBoardSize,
 } from "../core/go_board.js";
 import {
   KATAGO_GLOBAL_FEATURES,
@@ -744,6 +746,239 @@ test("KataGoPlayer auto-resigns after 3 consecutive low-winrate moves and respec
     for (let mc = 28; mc <= 36; mc += 2) {
       assert.equal((await p.chooseMove({ boardSize: 9, moveCount: mc })).action, 0);
     }
+  } finally {
+    sharedAiWorker.search = origSearch;
+  }
+});
+
+test("maxHandicapForBoardSize and getHandicapPoints return standard star points across sizes", () => {
+  assert.equal(maxHandicapForBoardSize(19), 9);
+  assert.equal(maxHandicapForBoardSize(13), 9);
+  assert.equal(maxHandicapForBoardSize(11), 9);
+  assert.equal(maxHandicapForBoardSize(9), 5);
+  assert.equal(maxHandicapForBoardSize(7), 4);
+  assert.equal(maxHandicapForBoardSize(5), 0);
+
+  assert.deepEqual(getHandicapPoints(19, 0), []);
+  assert.deepEqual(getHandicapPoints(19, 1), []);
+  assert.deepEqual(
+    getHandicapPoints(19, 4).map((p) => actionToGtp(p, 19)),
+    ["D4", "Q16", "Q4", "D16"]
+  );
+  assert.deepEqual(
+    getHandicapPoints(19, 9).map((p) => actionToGtp(p, 19)),
+    ["D4", "Q16", "Q4", "D16", "D10", "Q10", "K4", "K16", "K10"]
+  );
+  assert.deepEqual(
+    getHandicapPoints(13, 5).map((p) => actionToGtp(p, 13)),
+    ["D4", "K10", "K4", "D10", "G7"]
+  );
+  assert.deepEqual(
+    getHandicapPoints(11, 9).map((p) => actionToGtp(p, 11)),
+    ["C3", "J9", "J3", "C9", "C6", "J6", "F3", "F9", "F6"]
+  );
+  assert.deepEqual(
+    getHandicapPoints(9, 9).map((p) => actionToGtp(p, 9)),
+    ["C3", "G7", "G3", "C7", "E5"]
+  );
+  assert.deepEqual(
+    getHandicapPoints(7, 9).map((p) => actionToGtp(p, 7)),
+    ["C3", "E5", "E3", "C5"]
+  );
+
+  for (const [n, h] of [[19, 9], [13, 9], [11, 9], [9, 5], [7, 4]]) {
+    const pts = getHandicapPoints(n, h);
+    assert.equal(new Set(pts).size, pts.length, `Duplicate handicap points on ${n}x${n}`);
+  }
+});
+
+test("GoBoard handicap init preserves Zobrist hash, snapshots, White-first turn, and SGF HA/AB", () => {
+  const b = new GoBoard(19, 0.5, -1, 4);
+  assert.equal(b.handicap, 4);
+  assert.equal(b.handicapStones.length, 4);
+  assert.equal(b.toPlay, WHITE);
+  assert.equal(b.moveCount, 0);
+  assert.equal(b.moveHistory.length, 0);
+
+  const coords = ["D4", "Q16", "Q4", "D16"];
+  for (const c of coords) {
+    assert.equal(b.grid[gtpToAction(c, 19)], BLACK);
+    assert.equal(b.isLegal(gtpToAction(c, 19)), false);
+  }
+
+  // Compare Zobrist hash against an equivalent board built with plays + passes
+  const manual = new GoBoard(19, 0.5);
+  for (let i = 0; i < coords.length; i++) {
+    assert.equal(manual.play(gtpToAction(coords[i], 19)), true);
+    if (i < coords.length - 1) assert.equal(manual.play(manual.passAction), true);
+  }
+  assert.equal(hashToHex(b.boardHash), hashToHex(manual.boardHash));
+  assert.equal(b.hashSet.has(b.boardHash), true);
+
+  const cloned = b.clone();
+  assert.equal(cloned.handicap, 4);
+  assert.deepEqual(cloned.handicapStones, b.handicapStones);
+  assert.equal(hashToHex(cloned.boardHash), hashToHex(b.boardHash));
+
+  const restored = GoBoard.fromSnapshot(b.toSnapshot());
+  assert.equal(restored.handicap, 4);
+  assert.deepEqual(restored.handicapStones, b.handicapStones);
+  assert.equal(restored.toPlay, WHITE);
+  assert.equal(hashToHex(restored.boardHash), hashToHex(b.boardHash));
+
+  assert.equal(restored.play(gtpToAction("K10", 19)), true);
+  const sgf = exportSgf(restored, { blackName: "Human", whiteName: "KataGo b10c128" });
+  assert.ok(sgf.includes("KM[0.5]"), sgf);
+  assert.ok(sgf.includes("HA[4]AB[dp][pd][pp][dd]"), sgf);
+  assert.ok(sgf.includes(";W[jj]"), sgf);
+});
+
+test("encodeKataGoFeatures and encodeAzgoFeatures handle handicap openings cleanly", () => {
+  // 19x19 H4 KataGo encoding (White to play, empty moveHistory)
+  const b19 = new GoBoard(19, 0.5, -1, 4);
+  const nc19 = 19 * 19;
+  const { binInputs, globalInputs } = encodeKataGoFeatures(b19);
+  assert.equal(binInputs.every(Number.isFinite), true);
+  assert.equal(globalInputs.every(Number.isFinite), true);
+  assert.ok(Math.abs(globalInputs[5] - 0.5 / 20.0) < 1e-6);
+  // White has 0 stones (plane 1), Black handicap stones appear on opp plane (plane 2)
+  let plaCount = 0;
+  let oppCount = 0;
+  for (let i = 0; i < nc19; i++) {
+    plaCount += binInputs[1 * nc19 + i];
+    oppCount += binInputs[2 * nc19 + i];
+  }
+  assert.equal(plaCount, 0);
+  assert.equal(oppCount, 4);
+  // Check D4 mapped top-down: r=3,c=3 -> y=15,x=3
+  assert.equal(binInputs[2 * nc19 + (15 * 19 + 3)], 1.0);
+
+  // 11x11 H4 Mini-AZGo encoding (White to play, empty moveHistory)
+  const b11 = new GoBoard(11, 0.5, -1, 4);
+  const nc11 = 11 * 11;
+  const f = encodeAzgoFeatures(b11);
+  assert.equal(f.length, AZGO_FEATURE_PLANES * nc11);
+  assert.equal(f.every(Number.isFinite), true);
+  assert.equal(f[15 * nc11], 0.0, "Plane 15 should be 0 for WHITE to play");
+  let azSelf = 0;
+  let azOpp = 0;
+  for (let i = 0; i < nc11; i++) {
+    azSelf += f[0 * nc11 + i];
+    azOpp += f[1 * nc11 + i];
+  }
+  assert.equal(azSelf, 0);
+  assert.equal(azOpp, 4);
+  for (const hPos of b11.handicapStones) {
+    assert.equal(f[1 * nc11 + hPos], 1.0);
+    assert.equal(f[16 * nc11 + hPos], 0.0, "Occupied handicap point must be illegal");
+  }
+});
+
+test("GameController handles Human(Black) vs AI(White) handicap start, undo, and SGF", async () => {
+  const reg = new PlayerRegistry();
+  reg.register(humanPlayerDescriptor);
+  reg.register({
+    id: "det-white-ai",
+    name: "Det White AI",
+    shortName: "DetAI",
+    supportedBoardSizes: [19, 13, 11, 9, 7],
+    settingsSchema: [],
+    create: () => ({
+      async init() {},
+      async chooseMove(snap, { signal }) {
+        const bd = GoBoard.fromSnapshot(snap);
+        await new Promise((r) => setTimeout(r, 8));
+        if (signal?.aborted) return null;
+        const candidates = ["C6", "R14", "F3", "P17"];
+        for (const c of candidates) {
+          const a = gtpToAction(c, bd.boardSize);
+          if (bd.isLegal(a)) return { action: a, analysis: { blackWinrate: 0.85, simsCompleted: 1 } };
+        }
+        return { action: bd.passAction, analysis: { blackWinrate: 0.85, simsCompleted: 1 } };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const ctrl = new GameController(reg);
+  await ctrl.newGame({
+    boardSize: 19,
+    komi: 0.5,
+    handicap: 4,
+    blackSpec: { id: "human", config: {} },
+    whiteSpec: { id: "det-white-ai", config: {} },
+  });
+
+  const waitForHumanTurn = async (expectedMoveCount) => {
+    for (let i = 0; i < 100; i++) {
+      const st = ctrl.getState();
+      const pl = ctrl.players[ctrl.board.toPlay];
+      if (st.isHumanTurn && st.snapshot.moveCount === expectedMoveCount && pl && pl._pendingResolve) {
+        return st;
+      }
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    throw new Error(`Timed out waiting for human turn at moveCount=${expectedMoveCount}`);
+  };
+
+  // AI (White) must automatically play move 1
+  const st1 = await waitForHumanTurn(1);
+  assert.equal(st1.handicap, 4);
+  assert.equal(st1.snapshot.toPlay, BLACK);
+  assert.equal(st1.snapshot.moveHistory[0].color, WHITE);
+
+  // Human (Black) plays move 2, AI (White) replies move 3
+  assert.equal(ctrl.playHumanMove(gtpToAction("K10", 19)), true);
+  const st3 = await waitForHumanTurn(3);
+  assert.equal(st3.snapshot.moveHistory[1].color, BLACK);
+  assert.equal(st3.snapshot.moveHistory[2].color, WHITE);
+
+  // Undo pops 2 plies back to move 1 (Human Black to play)
+  ctrl.undo();
+  const stUndo = await waitForHumanTurn(1);
+  assert.equal(stUndo.snapshot.moveCount, 1);
+  assert.equal(stUndo.handicap, 4);
+  assert.equal(stUndo.snapshot.toPlay, BLACK);
+
+  const sgf = ctrl.exportSgf();
+  assert.ok(sgf.includes("HA[4]AB[dp][pd][pp][dd]"), sgf);
+  assert.ok(sgf.includes("KM[0.5]"), sgf);
+  assert.ok(sgf.includes(";W["), sgf);
+
+  await ctrl.dispose();
+});
+
+test("KataGoPlayer raises auto-resign minMoves when White gives a fixed handicap", async () => {
+  const origSearch = sharedAiWorker.search;
+  try {
+    sharedAiWorker.search = async () => ({
+      action: 0,
+      blackWinrate: 0.99,
+      blackScoreLead: 25.0,
+      topMoves: [],
+      simsCompleted: 1,
+      backend: "Mock",
+    });
+
+    const p = new KataGoPlayer({
+      id: "katago-b10c128",
+      name: "KataGo b10c128",
+      shortName: "KataGo b10c128",
+      defaultSims: 1,
+    });
+    p.modelKey = "mock-key";
+    p.color = WHITE;
+    p.config = { sims: 1, autoResign: "on" };
+
+    // On 19x19 with H4, White minMoves = 60 + 90 = 150 -> must not resign at move 65..69
+    for (const mc of [65, 67, 69]) {
+      assert.equal((await p.chooseMove({ boardSize: 19, moveCount: mc, handicap: 4 })).action, 0);
+    }
+
+    // Past move 150, 3 consecutive losing moves still resign
+    assert.equal((await p.chooseMove({ boardSize: 19, moveCount: 151, handicap: 4 })).action, 0);
+    assert.equal((await p.chooseMove({ boardSize: 19, moveCount: 153, handicap: 4 })).action, 0);
+    assert.equal((await p.chooseMove({ boardSize: 19, moveCount: 155, handicap: 4 })).action, "resign");
   } finally {
     sharedAiWorker.search = origSearch;
   }

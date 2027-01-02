@@ -750,6 +750,32 @@ input {
   font-variant-numeric: tabular-nums;
 }
 
+.field-select {
+  min-width: 152px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--well);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.field-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.field-hint {
+  margin: -5px 0 10px;
+  font-size: 11px;
+  color: var(--accent);
+  line-height: 1.35;
+}
+
 /* Player Slot Blocks */
 .player-slot {
   padding: 9px 10px;
