@@ -170,26 +170,26 @@ def main():
             set_theme(page, "light")
             page.screenshot(path=str(SCRATCH_DIR / "webgo_19x19_light.png"), full_page=True)
 
-            # 1b. 19x19 Human (Black) vs KataGo b10c128 (White) 4-stone handicap
-            print("[1b/5] Testing 19x19 Human vs KataGo b10c128 4-stone handicap (White first, undo, SGF, clamping) ...")
+            # 1b. 19x19 Human (Black) vs KataGo b10c128 (White) 4-stone handicap (applied LIVE without #btn-start)
+            print("[1b/5] Testing live Handicap, Komi, Board Size, and Player switches without clicking Start ...")
             set_theme(page, "dark")
             h_opts_19 = page.evaluate(
                 "() => Array.from(document.querySelectorAll('#handicap-select option')).map(o => o.value)"
             )
             assert page.locator("#handicap-select").is_enabled(), "#handicap-select must be enabled for Human vs AI"
             assert h_opts_19 == ["0", "2", "3", "4", "5", "6", "7", "8", "9"], f"Unexpected 19x19 handicap opts: {h_opts_19}"
+            page.locator("#cfg-w-sims").select_option("4")
             page.locator("#handicap-select").select_option("4")
             assert page.locator("#komi-input").input_value() == "0.5", "Handicap should auto-adjust komi 7.5 -> 0.5"
             assert page.locator("#handicap-hint").is_visible(), "#handicap-hint should be visible for H4"
-            page.locator("#cfg-w-sims").select_option("4")
-            page.locator("#btn-start").click()
 
+            # Must apply immediately WITHOUT clicking #btn-start
             wait_for_move_count(page, 1, timeout_s=150)
             wait_for_human_turn(page, 361, timeout_s=150)
             b_stones = page.locator("#goban-container svg .layer-stones circle[fill='url(#stone-black-grad)']").count()
             w_stones = page.locator("#goban-container svg .layer-stones circle[fill='url(#stone-white-grad)']").count()
             moves_h4 = get_moves(page)
-            print(f"  H4 opening: B_stones={b_stones}, W_stones={w_stones}, moves={moves_h4}")
+            print(f"  H4 live opening: B_stones={b_stones}, W_stones={w_stones}, moves={moves_h4}")
             assert b_stones == 4 and w_stones == 1, f"Expected 4B + 1W after AI White move 1, got {b_stones}B + {w_stones}W"
             assert "○" in moves_h4[0] and "pass" not in moves_h4[0].lower()
             for h_coord in ("D4", "Q16", "Q4", "D16"):
@@ -209,6 +209,16 @@ def main():
             wait_for_human_turn(page, 361, timeout_s=30)
             assert page.locator("#move-history-grid .hist-chip").count() == 1, "Undo should pop back to move 1 in H4 H-vs-A"
 
+            # Live Komi edit without clicking Start
+            page.locator("#komi-input").fill("1.5")
+            page.locator("#komi-input").dispatch_event("change")
+            with page.expect_download() as dl_k:
+                page.locator("#btn-export-sgf").click()
+            sgf_k = Path(dl_k.value.path()).read_text()
+            assert "KM[1.5]" in sgf_k, f"Expected live komi update KM[1.5] in SGF: {sgf_k[:200]}"
+            page.locator("#komi-input").fill("0.5")
+            page.locator("#komi-input").dispatch_event("change")
+
             with page.expect_download() as dl_h4:
                 page.locator("#btn-export-sgf").click()
             sgf_h4 = Path(dl_h4.value.path()).read_text()
@@ -217,8 +227,12 @@ def main():
             )
             print(f"  H4 SGF OK: len={len(sgf_h4)}")
 
-            # Verify board-size clamping (9 stones on 19x19 -> 5 stones on 9x9), immediate board resize, & komi restoration
+            # Verify live 9-stone handicap, board-size clamping (9 -> 5 on 9x9), clear to 0, & live komi restore
             page.locator("#handicap-select").select_option("9")
+            page.wait_for_function(
+                "() => document.querySelectorAll(\"#goban-container svg .layer-stones circle[fill='url(#stone-black-grad)']\").length === 9",
+                timeout=10000,
+            )
             page.locator("#size-9").click()
             page.wait_for_selector("#goban-container svg [data-coord='J9']", timeout=5000)
             assert page.locator("#goban-container svg [data-coord]").count() == 81, (
@@ -229,6 +243,10 @@ def main():
             )
             assert h_opts_9 == ["0", "2", "3", "4", "5"], f"Unexpected 9x9 handicap opts: {h_opts_9}"
             assert page.locator("#handicap-select").input_value() == "5", "Expected 9 -> 5 clamp on 9x9"
+            page.wait_for_function(
+                "() => document.querySelectorAll(\"#goban-container svg .layer-stones circle[fill='url(#stone-black-grad)']\").length === 5",
+                timeout=10000,
+            )
             page.locator("#size-19").click()
             page.wait_for_selector("#goban-container svg [data-coord='T19']", timeout=5000)
             assert page.locator("#goban-container svg [data-coord]").count() == 361, (
@@ -236,6 +254,22 @@ def main():
             )
             page.locator("#handicap-select").select_option("0")
             assert page.locator("#komi-input").input_value() == "7.5", "Resetting handicap to 0 should restore komi 0.5 -> 7.5"
+            page.wait_for_function(
+                "() => document.querySelectorAll(\"#goban-container svg .layer-stones circle[fill='url(#stone-black-grad)']\").length === 0",
+                timeout=10000,
+            )
+
+            # Verify live player switch (White KataGo -> Human) without clicking Start
+            wait_for_human_turn(page, 361, timeout_s=30)
+            page.locator("#select-white").select_option("human")
+            time.sleep(0.2)
+            assert page.locator("#handicap-select").is_disabled(), "#handicap-select must disable for Human vs Human"
+            page.locator("#goban-container svg [data-coord='Q16']").click()
+            wait_for_move_count(page, 1, timeout_s=10)
+            wait_for_human_turn(page, 361, timeout_s=10)
+            page.locator("#goban-container svg [data-coord='D4']").click()
+            wait_for_move_count(page, 2, timeout_s=10)
+            print(f"  Live White->Human switch OK: moves={get_moves(page)}")
 
             # 2. 19x19 KataGo b10c128 vs Super-Brain b12c192 (AI vs AI + Pause/Step/Undo/SGF)
             print("[2/5] Testing 19x19 b10c128 vs Super-Brain b12c192 + Pause/Step/Undo/SGF ...")

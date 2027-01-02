@@ -123,6 +123,7 @@ export class GameController extends EventTarget {
     this.lastError = null;
     this.activeAbort = null;
     this.turnToken = 0;
+    this._playerTokens = { [BLACK]: 0, [WHITE]: 0 };
     this._loopRunning = false;
     this._disposed = false;
   }
@@ -216,7 +217,7 @@ export class GameController extends EventTarget {
     this.lastThinking = null;
   }
 
-  async _createAndInitPlayer(color, spec, token = undefined) {
+  async _createAndInitPlayer(color, spec, isStale = () => false) {
     const desc = this.registry.get(spec.id);
     if (!desc) throw new Error(`Unknown player id: ${spec.id}`);
     const player = desc.create(spec.config || {});
@@ -226,7 +227,7 @@ export class GameController extends EventTarget {
       color,
       config: spec.config || {},
       onStatus: (statusInfo) => {
-        if (this._disposed || (token !== undefined && token !== this.turnToken)) return;
+        if (this._disposed || isStale()) return;
         this.lastThinking = {
           color,
           playerName: desc.shortName || desc.name,
@@ -251,6 +252,8 @@ export class GameController extends EventTarget {
   async newGame({ boardSize, komi, handicap = 0, blackSpec, whiteSpec, autoStart = true } = {}) {
     this._cancelActiveTurn();
     const token = ++this.turnToken;
+    this._playerTokens[BLACK]++;
+    this._playerTokens[WHITE]++;
     this.lastError = null;
     this.resignedBy = null;
     this.lastResultText = "";
@@ -278,10 +281,11 @@ export class GameController extends EventTarget {
     await this._disposePlayer(WHITE);
     if (token !== this.turnToken || this._disposed) return;
 
+    const isStale = () => token !== this.turnToken;
     try {
       const [pb, pw] = await Promise.all([
-        this._createAndInitPlayer(BLACK, this.playerSpecs[BLACK], token),
-        this._createAndInitPlayer(WHITE, this.playerSpecs[WHITE], token),
+        this._createAndInitPlayer(BLACK, this.playerSpecs[BLACK], isStale),
+        this._createAndInitPlayer(WHITE, this.playerSpecs[WHITE], isStale),
       ]);
       if (token !== this.turnToken || this._disposed) {
         await pb.dispose?.();
@@ -308,33 +312,103 @@ export class GameController extends EventTarget {
 
   async setPlayer(color, spec) {
     if (color !== BLACK && color !== WHITE) return;
-    const wasActiveColor = this.board.toPlay === color && this.status === "thinking";
+    const pToken = ++this._playerTokens[color];
+    const isActiveColor = this.board.toPlay === color;
     const shouldResume =
       this.status === "playing" || this.status === "thinking" || this.status === "idle";
-    if (wasActiveColor) {
+    if (isActiveColor && (this.status === "thinking" || this.status === "playing")) {
       this._cancelActiveTurn();
     }
     this.lastError = null;
     this.playerSpecs[color] = { id: spec.id, config: { ...(spec.config || {}) } };
+    if (
+      isActiveColor &&
+      !this.board.gameOver &&
+      this.resignedBy === null &&
+      this.status !== "scoring" &&
+      this.status !== "paused"
+    ) {
+      this.status = "idle";
+      this._emitState();
+    }
     await this._disposePlayer(color);
+    if (pToken !== this._playerTokens[color] || this._disposed) return;
+
+    let player;
     try {
-      this.players[color] = await this._createAndInitPlayer(color, this.playerSpecs[color]);
+      player = await this._createAndInitPlayer(
+        color,
+        this.playerSpecs[color],
+        () => pToken !== this._playerTokens[color]
+      );
     } catch (err) {
+      if (pToken !== this._playerTokens[color] || this._disposed) return;
       this.status = "paused";
       this.lastError = err?.message || String(err);
       this._emit("error", { message: this.lastError });
       this._emitState();
       return;
     }
-    if (!this.board.gameOver && this.resignedBy === null && shouldResume) {
-      this.status = "playing";
-      this._emitState();
-      if (this.board.toPlay === color || !this.activeAbort) {
+    if (pToken !== this._playerTokens[color] || this._disposed) {
+      await player.dispose?.();
+      return;
+    }
+    if (player?.config && typeof player.config === "object") {
+      Object.assign(player.config, this.playerSpecs[color].config);
+    }
+    this.players[color] = player;
+
+    if (
+      !this.board.gameOver &&
+      this.resignedBy === null &&
+      this.status !== "scoring" &&
+      shouldResume
+    ) {
+      if (this.board.toPlay === color || !this._loopRunning) {
+        this.status = "playing";
+        this._emitState();
         this._runTurn();
+      } else {
+        this._emitState();
       }
     } else {
       this._emitState();
     }
+  }
+
+  setKomi(komi) {
+    const k = Number(komi);
+    if (!Number.isFinite(k)) return;
+    this.board.komi = k;
+    for (let i = 0; i < this.snapshots.length; i++) {
+      this.snapshots[i].komi = k;
+    }
+    if (this.status === "gameover" && this.resignedBy === null) {
+      const info = buildResultInfo(
+        this.board,
+        null,
+        this._playerDisplayName(BLACK),
+        this._playerDisplayName(WHITE),
+        this.deadStones
+      );
+      this.resultInfo = info;
+      this.lastResultText = info.shortCode;
+    }
+    this._emitState();
+  }
+
+  updatePlayerConfig(color, partialConfig = {}) {
+    if (color !== BLACK && color !== WHITE) return;
+    if (!this.playerSpecs[color]) return;
+    this.playerSpecs[color].config = {
+      ...(this.playerSpecs[color].config || {}),
+      ...partialConfig,
+    };
+    const player = this.players[color];
+    if (player?.config && typeof player.config === "object") {
+      Object.assign(player.config, partialConfig);
+    }
+    this._emitState();
   }
 
   async swapPlayers() {
@@ -348,6 +422,8 @@ export class GameController extends EventTarget {
     };
     this._cancelActiveTurn();
     const token = ++this.turnToken;
+    this._playerTokens[BLACK]++;
+    this._playerTokens[WHITE]++;
     this.lastError = null;
     this.deadStones = new Set();
     this.scoringMeta = null;
@@ -355,10 +431,11 @@ export class GameController extends EventTarget {
     await this._disposePlayer(BLACK);
     await this._disposePlayer(WHITE);
     if (token !== this.turnToken || this._disposed) return;
+    const isStale = () => token !== this.turnToken;
     try {
       const [pb, pw] = await Promise.all([
-        this._createAndInitPlayer(BLACK, blackSpec, token),
-        this._createAndInitPlayer(WHITE, whiteSpec, token),
+        this._createAndInitPlayer(BLACK, blackSpec, isStale),
+        this._createAndInitPlayer(WHITE, whiteSpec, isStale),
       ]);
       if (token !== this.turnToken || this._disposed) {
         await pb.dispose?.();
@@ -658,7 +735,13 @@ export class GameController extends EventTarget {
 
     const color = this.board.toPlay;
     const player = this.players[color];
-    if (!player) return;
+    if (!player) {
+      if (this.status !== "idle") {
+        this.status = "idle";
+        this._emitState();
+      }
+      return;
+    }
 
     const desc = this.registry.get(this.playerSpecs[color]?.id);
     const token = ++this.turnToken;

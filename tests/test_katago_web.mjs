@@ -1047,3 +1047,77 @@ test("GameController handles rapid overlapping newGame calls without stale think
   assert.equal(thinkingMessages.includes("late-first-13"), false, "Stale thinking event must be suppressed");
   await ctrl.dispose();
 });
+
+test("GameController.setPlayer swaps active Human <-> AI live and guards rapid player switches", async () => {
+  const reg = new PlayerRegistry();
+  reg.register(humanPlayerDescriptor);
+  const disposed = [];
+  reg.register({
+    id: "instant-ai",
+    name: "Instant AI",
+    shortName: "InstAI",
+    supportedBoardSizes: [19, 13, 11, 9, 7],
+    settingsSchema: [],
+    create: (cfg) => ({
+      tag: cfg.tag || "ai",
+      config: { sims: cfg.sims ?? 4, autoResign: cfg.autoResign ?? "on" },
+      async init() {
+        if (cfg.delayMs) await new Promise((r) => setTimeout(r, cfg.delayMs));
+      },
+      async chooseMove(snap, { signal }) {
+        const bd = GoBoard.fromSnapshot(snap);
+        await new Promise((r) => setTimeout(r, cfg.moveDelayMs ?? 5));
+        if (signal?.aborted) return null;
+        return { action: gtpToAction(cfg.move || "E5", bd.boardSize) };
+      },
+      async dispose() {
+        disposed.push(cfg.tag || "ai");
+      },
+    }),
+  });
+
+  const ctrl = new GameController(reg);
+  await ctrl.newGame({
+    boardSize: 9,
+    komi: 7.5,
+    blackSpec: { id: "human", config: {} },
+    whiteSpec: { id: "human", config: {} },
+  });
+  assert.equal(ctrl.getState().isHumanTurn, true);
+
+  // Replace waiting Human (Black) with AI -> AI must cancel Human wait and immediately play E5
+  await ctrl.setPlayer(BLACK, { id: "instant-ai", config: { tag: "ai-black", move: "E5", sims: 4 } });
+  for (let i = 0; i < 60 && ctrl.getState().snapshot.moveCount < 1; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(ctrl.getState().snapshot.moveCount, 1);
+  assert.equal(ctrl.getState().snapshot.moveHistory[0].action, gtpToAction("E5", 9));
+
+  // Replace active AI (White) with Human -> isHumanTurn becomes true immediately
+  const slowWhite = ctrl.setPlayer(WHITE, {
+    id: "instant-ai",
+    config: { tag: "slow-w", delayMs: 40, move: "D4" },
+  });
+  await new Promise((r) => setTimeout(r, 5));
+  const humanWhite = ctrl.setPlayer(WHITE, { id: "human", config: {} });
+  await Promise.all([slowWhite, humanWhite]);
+
+  assert.equal(ctrl.getState().playerSpecs[WHITE].id, "human");
+  assert.equal(ctrl.getState().isHumanTurn, true);
+  assert.ok(disposed.includes("slow-w"), "Superseded White AI must be disposed");
+
+  // updatePlayerConfig mutates live player config without restarting game
+  ctrl.updatePlayerConfig(BLACK, { sims: 32, autoResign: "off" });
+  assert.equal(ctrl.getState().playerSpecs[BLACK].config.sims, 32);
+  assert.equal(ctrl.players[BLACK].config.sims, 32);
+  assert.equal(ctrl.players[BLACK].config.autoResign, "off");
+
+  // setKomi updates board, all snapshots, and SGF without resetting moves
+  ctrl.setKomi(5.5);
+  assert.equal(ctrl.getState().snapshot.komi, 5.5);
+  assert.equal(ctrl.getState().snapshots[0].komi, 5.5);
+  assert.equal(ctrl.getState().snapshot.moveCount, 1);
+  assert.ok(ctrl.exportSgf().includes("KM[5.5]"));
+
+  await ctrl.dispose();
+});

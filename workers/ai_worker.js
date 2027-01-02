@@ -58,10 +58,17 @@ function availableFetches(session, schema) {
 
 let ortPromise = null;
 const sessionCache = new Map(); // modelKey -> { session, backend, schema, inputDtype, ort }
+const inflightSessions = new Map(); // modelKey -> { promise, waiters: Set<number> }
 const cancelledIds = new Set();
 
 function post(msg) {
   self.postMessage(msg);
+}
+
+function broadcastStatus(waiters, payload) {
+  for (const requestId of waiters) {
+    post({ type: "status", requestId, ...payload });
+  }
 }
 
 function float32ToFloat16(float32Array) {
@@ -169,7 +176,7 @@ async function getOrt() {
   return ortPromise;
 }
 
-async function fetchModelBytesWithProgress(url, requestId, label) {
+async function fetchModelBytesWithProgress(url, reportStatus, label) {
   let cache = null;
   try {
     if (typeof caches !== "undefined") {
@@ -178,9 +185,7 @@ async function fetchModelBytesWithProgress(url, requestId, label) {
       if (cached) {
         const buf = await cached.arrayBuffer();
         if (buf.byteLength > 0) {
-          post({
-            type: "status",
-            requestId,
+          reportStatus({
             phase: "cached",
             message: `Loaded ${label} from browser cache`,
             loaded: buf.byteLength,
@@ -194,9 +199,7 @@ async function fetchModelBytesWithProgress(url, requestId, label) {
     cache = null;
   }
 
-  post({
-    type: "status",
-    requestId,
+  reportStatus({
     phase: "downloading",
     message: `Downloading ${label}…`,
     loaded: 0,
@@ -224,9 +227,7 @@ async function fetchModelBytesWithProgress(url, requestId, label) {
       const now = performance.now();
       if (now - lastReport > 90 || (total > 0 && loaded >= total)) {
         lastReport = now;
-        post({
-          type: "status",
-          requestId,
+        reportStatus({
           phase: "downloading",
           message:
             total > 0
@@ -329,62 +330,77 @@ async function ensureSession({ requestId, modelKey, modelUrl, modelBytes, prefer
   if (sessionCache.has(modelKey)) {
     return sessionCache.get(modelKey);
   }
-
-  const ort = await getOrt();
-  const displayName = label || modelKey;
-  let bytes;
-  if (modelBytes) {
-    bytes = modelBytes instanceof Uint8Array ? modelBytes : new Uint8Array(modelBytes);
-  } else {
-    bytes = await fetchModelBytesWithProgress(modelUrl, requestId, displayName);
+  if (inflightSessions.has(modelKey)) {
+    const inflight = inflightSessions.get(modelKey);
+    inflight.waiters.add(requestId);
+    return inflight.promise;
   }
 
-  post({
-    type: "status",
-    requestId,
-    phase: "initializing",
-    message: `Initializing ${displayName}…`,
-  });
+  const waiters = new Set([requestId]);
+  const reportStatus = (payload) => broadcastStatus(waiters, payload);
 
-  let session = null;
-  let backend = "WASM CPU";
-  let schema = "gobanlens";
-  let inputDtype = "float32";
-  let azgoPlanes = AZGO_FEATURE_PLANES;
+  const promise = (async () => {
+    const ort = await getOrt();
+    const displayName = label || modelKey;
+    let bytes;
+    if (modelBytes) {
+      bytes = modelBytes instanceof Uint8Array ? modelBytes : new Uint8Array(modelBytes);
+    } else {
+      bytes = await fetchModelBytesWithProgress(modelUrl, reportStatus, displayName);
+    }
 
-  if (preferWebGpu && (await detectWebGpu())) {
-    try {
+    reportStatus({
+      phase: "initializing",
+      message: `Initializing ${displayName}…`,
+    });
+
+    let session = null;
+    let backend = "WASM CPU";
+    let schema = "gobanlens";
+    let inputDtype = "float32";
+    let azgoPlanes = AZGO_FEATURE_PLANES;
+
+    if (preferWebGpu && (await detectWebGpu())) {
+      try {
+        session = await ort.InferenceSession.create(bytes, {
+          executionProviders: ["webgpu"],
+          graphOptimizationLevel: "all",
+        });
+        schema = detectModelSchema(session.inputNames || [], session.outputNames || []);
+        inputDtype = detectInputDtype(session, schema);
+        azgoPlanes = schema === "azgo" ? detectAzgoPlanes(session) : AZGO_FEATURE_PLANES;
+        await testSessionRun(ort, session, schema, inputDtype, azgoPlanes);
+        backend = "WebGPU";
+      } catch {
+        try {
+          session?.release?.();
+        } catch {}
+        session = null;
+      }
+    }
+
+    if (!session) {
       session = await ort.InferenceSession.create(bytes, {
-        executionProviders: ["webgpu"],
+        executionProviders: ["wasm"],
         graphOptimizationLevel: "all",
       });
       schema = detectModelSchema(session.inputNames || [], session.outputNames || []);
       inputDtype = detectInputDtype(session, schema);
       azgoPlanes = schema === "azgo" ? detectAzgoPlanes(session) : AZGO_FEATURE_PLANES;
-      await testSessionRun(ort, session, schema, inputDtype, azgoPlanes);
-      backend = "WebGPU";
-    } catch {
-      try {
-        session?.release?.();
-      } catch {}
-      session = null;
+      backend = "WASM CPU";
     }
-  }
 
-  if (!session) {
-    session = await ort.InferenceSession.create(bytes, {
-      executionProviders: ["wasm"],
-      graphOptimizationLevel: "all",
-    });
-    schema = detectModelSchema(session.inputNames || [], session.outputNames || []);
-    inputDtype = detectInputDtype(session, schema);
-    azgoPlanes = schema === "azgo" ? detectAzgoPlanes(session) : AZGO_FEATURE_PLANES;
-    backend = "WASM CPU";
-  }
+    const entry = { session, backend, schema, inputDtype, azgoPlanes, ort };
+    sessionCache.set(modelKey, entry);
+    return entry;
+  })();
 
-  const entry = { session, backend, schema, inputDtype, azgoPlanes, ort };
-  sessionCache.set(modelKey, entry);
-  return entry;
+  inflightSessions.set(modelKey, { promise, waiters });
+  try {
+    return await promise;
+  } finally {
+    inflightSessions.delete(modelKey);
+  }
 }
 
 async function evalAzgoBatch(entry, boards) {

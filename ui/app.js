@@ -250,9 +250,16 @@ function renderPlayerSelect(color) {
         s.appendChild(o);
       }
       s.value = String(cfg[field.key]);
-      s.addEventListener("change", () => {
+      s.addEventListener("change", async () => {
         const parsed = Number(s.value);
         cfg[field.key] = Number.isNaN(parsed) ? s.value : parsed;
+        if (controller.getState().playerSpecs[color]?.id === pendingSpecs[color].id) {
+          if (field.key === "precision") {
+            await controller.setPlayer(color, pendingSpecs[color]);
+          } else {
+            controller.updatePlayerConfig(color, { [field.key]: cfg[field.key] });
+          }
+        }
       });
       row.appendChild(s);
     } else if (field.type === "range") {
@@ -272,6 +279,9 @@ function renderPlayerSelect(color) {
       r.addEventListener("input", () => {
         cfg[field.key] = Number(r.value);
         valSpan.textContent = cfg[field.key].toFixed(2);
+        if (controller.getState().playerSpecs[color]?.id === pendingSpecs[color].id) {
+          controller.updatePlayerConfig(color, { [field.key]: cfg[field.key] });
+        }
       });
       wrap.append(r, valSpan);
       row.appendChild(wrap);
@@ -290,6 +300,7 @@ function renderPlayerSelect(color) {
           bytes: new Uint8Array(buf),
         };
         cfg[field.key] = file.name;
+        await controller.setPlayer(color, pendingSpecs[color]);
       });
       row.appendChild(f);
     }
@@ -702,21 +713,33 @@ function renderState(st) {
 }
 
 function wireEvents() {
-  el("select-black").addEventListener("change", (ev) => {
+  el("select-black").addEventListener("change", async (ev) => {
     const id = ev.target.value;
     pendingSpecs[BLACK] = { id, config: registry.defaultConfig(id) };
     renderPlayerSelect(BLACK);
     syncHandicapAfterPlayerChange();
+    if (id === "katago-custom" && !customModels[BLACK]) return;
+    if ((controller.getState().handicap || 0) >= 2 && !isPendingHumanVsAi()) {
+      await startNewGame();
+      return;
+    }
+    await controller.setPlayer(BLACK, pendingSpecs[BLACK]);
   });
 
-  el("select-white").addEventListener("change", (ev) => {
+  el("select-white").addEventListener("change", async (ev) => {
     const id = ev.target.value;
     pendingSpecs[WHITE] = { id, config: registry.defaultConfig(id) };
     renderPlayerSelect(WHITE);
     syncHandicapAfterPlayerChange();
+    if (id === "katago-custom" && !customModels[WHITE]) return;
+    if ((controller.getState().handicap || 0) >= 2 && !isPendingHumanVsAi()) {
+      await startNewGame();
+      return;
+    }
+    await controller.setPlayer(WHITE, pendingSpecs[WHITE]);
   });
 
-  el("handicap-select").addEventListener("change", (ev) => {
+  el("handicap-select").addEventListener("change", async (ev) => {
     const prevH = pendingHandicap;
     pendingHandicap = Number(ev.target.value) || 0;
     if (prevH < 2 && pendingHandicap >= 2 && pendingKomi === 7.5) {
@@ -727,11 +750,16 @@ function wireEvents() {
       el("komi-input").value = String(pendingKomi);
     }
     renderHandicapControl();
+    if (pendingHandicap !== prevH || (controller.getState().handicap || 0) !== pendingHandicap) {
+      await startNewGame();
+    }
   });
 
   el("komi-input").addEventListener("change", (ev) => {
     const v = Number(ev.target.value);
-    if (Number.isFinite(v)) pendingKomi = v;
+    if (!Number.isFinite(v)) return;
+    pendingKomi = v;
+    controller.setKomi(v);
   });
 
   el("btn-swap").addEventListener("click", async () => {
