@@ -217,15 +217,23 @@ def main():
             )
             print(f"  H4 SGF OK: len={len(sgf_h4)}")
 
-            # Verify board-size clamping (9 stones on 19x19 -> 5 stones on 9x9) & komi restoration
+            # Verify board-size clamping (9 stones on 19x19 -> 5 stones on 9x9), immediate board resize, & komi restoration
             page.locator("#handicap-select").select_option("9")
             page.locator("#size-9").click()
+            page.wait_for_selector("#goban-container svg [data-coord='J9']", timeout=5000)
+            assert page.locator("#goban-container svg [data-coord]").count() == 81, (
+                "Clicking #size-9 should immediately resize the board to 9x9 without clicking Start"
+            )
             h_opts_9 = page.evaluate(
                 "() => Array.from(document.querySelectorAll('#handicap-select option')).map(o => o.value)"
             )
             assert h_opts_9 == ["0", "2", "3", "4", "5"], f"Unexpected 9x9 handicap opts: {h_opts_9}"
             assert page.locator("#handicap-select").input_value() == "5", "Expected 9 -> 5 clamp on 9x9"
             page.locator("#size-19").click()
+            page.wait_for_selector("#goban-container svg [data-coord='T19']", timeout=5000)
+            assert page.locator("#goban-container svg [data-coord]").count() == 361, (
+                "Clicking #size-19 should immediately resize the board to 19x19 without clicking Start"
+            )
             page.locator("#handicap-select").select_option("0")
             assert page.locator("#komi-input").input_value() == "7.5", "Resetting handicap to 0 should restore komi 0.5 -> 7.5"
 

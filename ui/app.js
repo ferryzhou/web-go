@@ -163,7 +163,10 @@ function renderBoardSizeButtons() {
     btn.dataset.size = String(size);
     btn.className = `seg-btn${pendingBoardSize === size ? " active" : ""}`;
     btn.textContent = `${size}×${size}`;
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
+      if (size === pendingBoardSize && controller.getState().snapshot.boardSize === size) {
+        return;
+      }
       pendingBoardSize = size;
       ensureCompatibleSpecs();
       const maxH = maxHandicapForBoardSize(size);
@@ -174,6 +177,7 @@ function renderBoardSizeButtons() {
       }
       pendingKomi = pendingHandicap >= 2 ? 0.5 : 7.5;
       syncSetupControls();
+      await startNewGame();
     });
     seg.appendChild(btn);
   }

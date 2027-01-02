@@ -216,7 +216,7 @@ export class GameController extends EventTarget {
     this.lastThinking = null;
   }
 
-  async _createAndInitPlayer(color, spec) {
+  async _createAndInitPlayer(color, spec, token = undefined) {
     const desc = this.registry.get(spec.id);
     if (!desc) throw new Error(`Unknown player id: ${spec.id}`);
     const player = desc.create(spec.config || {});
@@ -226,7 +226,7 @@ export class GameController extends EventTarget {
       color,
       config: spec.config || {},
       onStatus: (statusInfo) => {
-        if (this._disposed) return;
+        if (this._disposed || (token !== undefined && token !== this.turnToken)) return;
         this.lastThinking = {
           color,
           playerName: desc.shortName || desc.name,
@@ -250,6 +250,7 @@ export class GameController extends EventTarget {
 
   async newGame({ boardSize, komi, handicap = 0, blackSpec, whiteSpec, autoStart = true } = {}) {
     this._cancelActiveTurn();
+    const token = ++this.turnToken;
     this.lastError = null;
     this.resignedBy = null;
     this.lastResultText = "";
@@ -270,17 +271,17 @@ export class GameController extends EventTarget {
       [WHITE]: { id: nextWhite.id, config: { ...(nextWhite.config || {}) } },
     };
 
-    await this._disposePlayer(BLACK);
-    await this._disposePlayer(WHITE);
-
-    const token = ++this.turnToken;
     this.status = "idle";
     this._emitState();
 
+    await this._disposePlayer(BLACK);
+    await this._disposePlayer(WHITE);
+    if (token !== this.turnToken || this._disposed) return;
+
     try {
       const [pb, pw] = await Promise.all([
-        this._createAndInitPlayer(BLACK, this.playerSpecs[BLACK]),
-        this._createAndInitPlayer(WHITE, this.playerSpecs[WHITE]),
+        this._createAndInitPlayer(BLACK, this.playerSpecs[BLACK], token),
+        this._createAndInitPlayer(WHITE, this.playerSpecs[WHITE], token),
       ]);
       if (token !== this.turnToken || this._disposed) {
         await pb.dispose?.();
@@ -346,16 +347,28 @@ export class GameController extends EventTarget {
       config: { ...(this.playerSpecs[BLACK].config || {}) },
     };
     this._cancelActiveTurn();
+    const token = ++this.turnToken;
     this.lastError = null;
     this.deadStones = new Set();
     this.scoringMeta = null;
     this.playerSpecs = { [BLACK]: blackSpec, [WHITE]: whiteSpec };
     await this._disposePlayer(BLACK);
     await this._disposePlayer(WHITE);
+    if (token !== this.turnToken || this._disposed) return;
     try {
-      this.players[BLACK] = await this._createAndInitPlayer(BLACK, blackSpec);
-      this.players[WHITE] = await this._createAndInitPlayer(WHITE, whiteSpec);
+      const [pb, pw] = await Promise.all([
+        this._createAndInitPlayer(BLACK, blackSpec, token),
+        this._createAndInitPlayer(WHITE, whiteSpec, token),
+      ]);
+      if (token !== this.turnToken || this._disposed) {
+        await pb.dispose?.();
+        await pw.dispose?.();
+        return;
+      }
+      this.players[BLACK] = pb;
+      this.players[WHITE] = pw;
     } catch (err) {
+      if (token !== this.turnToken || this._disposed) return;
       this.status = "paused";
       this.lastError = err?.message || String(err);
       this._emit("error", { message: this.lastError });

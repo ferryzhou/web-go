@@ -983,3 +983,67 @@ test("KataGoPlayer raises auto-resign minMoves when White gives a fixed handicap
     sharedAiWorker.search = origSearch;
   }
 });
+
+test("GameController handles rapid overlapping newGame calls without stale thinking events or overwrites", async () => {
+  const reg = new PlayerRegistry();
+  reg.register(humanPlayerDescriptor);
+  const disposedTags = [];
+  reg.register({
+    id: "slow-init-ai",
+    name: "Slow Init AI",
+    shortName: "SlowAI",
+    supportedBoardSizes: [19, 13, 11, 9, 7],
+    settingsSchema: [],
+    create: (cfg) => {
+      const tag = cfg.tag || "unknown";
+      return {
+        tag,
+        async init({ onStatus }) {
+          onStatus?.({ phase: "initializing", message: `init-${tag}` });
+          await new Promise((r) => setTimeout(r, cfg.delayMs ?? 30));
+          onStatus?.({ phase: "initializing", message: `late-${tag}` });
+        },
+        async chooseMove(snap) {
+          return { action: snap.boardSize * snap.boardSize };
+        },
+        async dispose() {
+          disposedTags.push(tag);
+        },
+      };
+    },
+  });
+
+  const ctrl = new GameController(reg);
+  const emittedSizes = [];
+  const thinkingMessages = [];
+  ctrl.addEventListener("statechange", (ev) => emittedSizes.push(ev.detail.snapshot.boardSize));
+  ctrl.addEventListener("thinking", (ev) => thinkingMessages.push(ev.detail.message));
+
+  const g1 = ctrl.newGame({
+    boardSize: 13,
+    komi: 7.5,
+    blackSpec: { id: "human", config: {} },
+    whiteSpec: { id: "slow-init-ai", config: { tag: "first-13", delayMs: 45 } },
+    autoStart: false,
+  });
+  // Switch to 9x9 immediately while 13x13 init is still pending
+  await new Promise((r) => setTimeout(r, 5));
+  const g2 = ctrl.newGame({
+    boardSize: 9,
+    komi: 7.5,
+    blackSpec: { id: "human", config: {} },
+    whiteSpec: { id: "slow-init-ai", config: { tag: "second-9", delayMs: 10 } },
+    autoStart: false,
+  });
+
+  await Promise.all([g1, g2]);
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.equal(ctrl.getState().snapshot.boardSize, 9);
+  assert.equal(ctrl.players[WHITE]?.tag, "second-9");
+  assert.ok(emittedSizes.includes(13), "First game should emit reset board immediately");
+  assert.equal(emittedSizes[emittedSizes.length - 1], 9);
+  assert.ok(disposedTags.includes("first-13"), "Superseded player must be disposed");
+  assert.equal(thinkingMessages.includes("late-first-13"), false, "Stale thinking event must be suppressed");
+  await ctrl.dispose();
+});
