@@ -11,6 +11,7 @@ A **100% client-side, zero-backend Go web application** defaulting to **19×19**
 - **Zero Backend** — pure static HTML, Vanilla CSS, and ES-module JavaScript. KataGo models stream directly from Hugging Face with browser Cache API persistence; `Mini-AZGo 11×11` is bundled directly in `models/` for instant offline-ready play.
 - **Strictly Decoupled UI & Player Architecture** — `ui/` interacts solely with `GameController` and the pluggable `GoPlayer` contract (`Human vs AI`, `AI vs AI`, `Human vs Human`).
 - **Multi-Schema ONNX Support** — auto-detects `gobanlens` (`bin_inputs` / `policy_board`), `kaya`/`katago-onnx` (`bin_input` / `policy`, including multi-head policy outputs and pre-tanh ownership), and `azgo` (`features` 17/23-plane / `policy_logits` / `value` / `ownership` / `score`).
+- **Dead-Stone Scoring & AI Auto-Resign** — double-pass or **Score Now** uses KataGo/AI neural ownership to auto-detect dead stones, lets you click any stone group to toggle alive/dead before finalizing, enables dead-stone-aware MCTS pass agreement, and offers toggleable AI Auto-Resign (`< 3%` winrate streak).
 - **Live Analysis & Game Flow** — winrate bar, score lead, clickable winrate history graph, Top-5 candidate table & board overlay, ownership heatmap, move numbers, move-history review (`←` / `→` / `Esc`), Pause/Step AI vs AI, Undo, Resign, clear WIN/LOSS/DRAW result card, and SGF export.
 - **Themes & Sound** — dark and light themes plus optional Web Audio stone clack.
 

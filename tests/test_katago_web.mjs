@@ -9,6 +9,7 @@ import {
   GoBoard,
   WHITE,
   actionToGtp,
+  detectDeadStonesFromOwnership,
   exportSgf,
   gtpToAction,
   hashToHex,
@@ -35,6 +36,8 @@ import { GameController } from "../core/game_controller.js";
 import { PlayerRegistry } from "../core/player_interface.js";
 import { humanPlayerDescriptor } from "../players/human_player.js";
 import { createDefaultRegistry } from "../players/register_players.js";
+import { KataGoPlayer } from "../players/katago_player.js";
+import { sharedAiWorker } from "../players/worker_client.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -534,5 +537,214 @@ test("createDefaultRegistry registers Mini-AZGo strictly on 11x11 and enables 11
   assert.equal(reg.isSupported("mini-azgo-11x11-small", 9), false);
   for (const id of ["human", "katago-b10c128", "katago-b12c192", "katago-b28c512nbt", "katago-custom"]) {
     assert.equal(reg.isSupported(id, 11), true, `${id} should support 11x11`);
+  }
+});
+
+test("Dead-stone scoring removes whole dead chains and turns surrounded area into enclosing territory", () => {
+  const b = new GoBoard(5, 2.5);
+  // Black forms a solid wall across row 2 (A3..E3) enclosing rows 0..1;
+  // White has a connected 2-stone dead chain at B1,C1 inside Black's territory.
+  for (let c = 0; c < 5; c++) b.grid[2 * 5 + c] = BLACK;
+  b.grid[0 * 5 + 1] = WHITE;
+  b.grid[0 * 5 + 2] = WHITE;
+  // White owns row 4 with a live wall on row 3
+  for (let c = 0; c < 5; c++) b.grid[3 * 5 + c] = WHITE;
+
+  const chain = b.getGroupStones(0 * 5 + 1).sort((x, y) => x - y);
+  assert.deepEqual(chain, [1, 2]);
+  assert.deepEqual(b.getGroupStones(0 * 5 + 0), []);
+
+  // Naive Tromp-Taylor counts rows 0..1 empty cells as neutral (0 points for Black!)
+  const naive = b.computeScoreAndOwnership();
+  assert.equal(naive.blackScore, 5); // only the 5 wall stones
+  assert.equal(naive.whiteScore, 12 + 2.5); // 5 wall + 5 empty row 4 + 2 dead stones + komi
+
+  // Ownership map strongly marks rows 0..1 (including dead W@B1,C1) as Black (+0.9) and rows 3..4 as White (-0.9)
+  const blackOwn = new Float32Array(25);
+  for (let r = 0; r <= 2; r++) {
+    for (let c = 0; c < 5; c++) blackOwn[r * 5 + c] = 0.9;
+  }
+  for (let r = 3; r <= 4; r++) {
+    for (let c = 0; c < 5; c++) blackOwn[r * 5 + c] = -0.9;
+  }
+  // Neutral/seki stone stays alive
+  b.grid[4 * 5 + 0] = BLACK;
+  blackOwn[4 * 5 + 0] = 0.1;
+
+  const dead = detectDeadStonesFromOwnership(b, blackOwn, 0.5);
+  assert.equal(dead.has(1), true);
+  assert.equal(dead.has(2), true);
+  assert.equal(dead.has(4 * 5 + 0), false, "Near-neutral stone must stay alive");
+
+  // Clean up neutral stone for exact area verification
+  b.grid[4 * 5 + 0] = 0;
+  const adjusted = b.computeScoreAndOwnership(dead);
+  assert.equal(adjusted.deadWhiteCount, 2);
+  assert.equal(adjusted.deadBlackCount, 0);
+  assert.equal(adjusted.blackScore, 15); // entire rows 0..2
+  assert.equal(adjusted.whiteScore, 10 + 2.5); // rows 3..4 + komi
+  assert.equal(adjusted.winner, BLACK);
+});
+
+test("runBatchedPuctMcts agrees to PASS when opponent passed with dead stones favoring root", async () => {
+  const b = new GoBoard(5, 2.5);
+  for (let c = 0; c < 5; c++) b.grid[2 * 5 + c] = BLACK;
+  for (let c = 0; c < 5; c++) b.grid[3 * 5 + c] = WHITE;
+  b.grid[0 * 5 + 1] = WHITE; // dead white stone inside Black's area
+  b.toPlay = BLACK;
+  b.consecutivePasses = 1; // White already passed; naive scoring says Black loses (5 vs 13.5), dead-stone says Black wins (15 vs 12.5)!
+
+  const fakeEval = async (boards) =>
+    boards.map((bd) => {
+      const logits = new Float32Array(26).fill(-10);
+      logits[bd.passAction] = 8.0;
+      logits[0] = 2.0; // slight alternative
+      const own = new Float32Array(25);
+      // Black to play: +0.95 for rows 0..2 (including dead W@B1), -0.95 for rows 3..4
+      const sign = bd.toPlay === BLACK ? 1 : -1;
+      for (let r = 0; r <= 2; r++) {
+        for (let c = 0; c < 5; c++) own[r * 5 + c] = 0.95 * sign;
+      }
+      for (let r = 3; r <= 4; r++) {
+        for (let c = 0; c < 5; c++) own[r * 5 + c] = -0.95 * sign;
+      }
+      return { policyLogits: logits, value: 0.4 * sign, scoreLead: 2.5 * sign, ownership: own };
+    });
+
+  const res = await runBatchedPuctMcts(b, fakeEval, { numSims: 20, batchSize: 4 });
+  assert.equal(res.action, b.passAction, "Dead-stone-aware MCTS should agree to PASS");
+  assert.ok(res.blackWinrate > 0.7, `Expected winning Black evaluation on PASS, got ${res.blackWinrate}`);
+});
+
+test("GameController interactive scoring lifecycle handles double-pass, group toggle, Score Now, and resume", async () => {
+  const reg = new PlayerRegistry();
+  reg.register(humanPlayerDescriptor);
+
+  const mockEvaluator = async (snap) => {
+    const own = new Float32Array(snap.boardSize * snap.boardSize).fill(0.0);
+    // Mark stone at B1 (1) as strongly Black-owned (dead White stone)
+    own[1] = 0.92;
+    return { blackWinrate: 0.8, blackScoreLead: 4.5, blackOwnership: own, estimatorName: "MockKata" };
+  };
+
+  const ctrl = new GameController(reg, { positionEvaluator: mockEvaluator });
+  await ctrl.newGame({
+    boardSize: 5,
+    komi: 2.5,
+    blackSpec: { id: "human", config: {} },
+    whiteSpec: { id: "human", config: {} },
+  });
+  const waitForHuman = async (expectedMoveCount) => {
+    for (let i = 0; i < 100; i++) {
+      const st = ctrl.getState();
+      const pl = ctrl.players[ctrl.board.toPlay];
+      if (
+        st.isHumanTurn &&
+        (expectedMoveCount === undefined || st.snapshot.moveCount === expectedMoveCount) &&
+        pl &&
+        pl._pendingResolve
+      ) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    throw new Error("Timed out waiting for HumanPlayer turn");
+  };
+
+  // Black encloses row 0..1 with row 2 wall; White puts dead stone at B1 (1)
+  const plays = [10, 1, 11, 15, 12, 16, 13, 17, 14, 18, 24, 19];
+  for (let i = 0; i < plays.length; i++) {
+    await waitForHuman(i);
+    assert.equal(ctrl.playHumanMove(plays[i]), true);
+  }
+  await waitForHuman(plays.length);
+
+  // Mid-game Score Now preserves move history on resume
+  const movesBefore = ctrl.getState().snapshot.moveCount;
+  await ctrl.enterScoringPhase({ fromGameOver: false });
+  assert.equal(ctrl.getState().status, "scoring");
+  assert.deepEqual(ctrl.getState().deadStones, [1]);
+  assert.equal(ctrl.getState().score.blackScore, 16);
+  ctrl.resumeFromScoring();
+  assert.equal(ctrl.getState().status, "playing");
+  assert.equal(ctrl.getState().snapshot.moveCount, movesBefore);
+
+  // Double-pass enters scoring phase automatically when human is playing
+  await waitForHuman(movesBefore);
+  assert.equal(ctrl.playHumanMove("pass"), true);
+  await waitForHuman(movesBefore + 1);
+  assert.equal(ctrl.playHumanMove("pass"), true);
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(ctrl.getState().status, "scoring");
+  assert.deepEqual(ctrl.getState().deadStones, [1]);
+  assert.equal(ctrl.getState().score.blackScore, 16);
+
+  // Toggle dead stone alive -> score drops; clearDeadStones -> 0 dead; toggle back -> restored
+  ctrl.toggleDeadGroup(1);
+  assert.equal(ctrl.getState().deadStones.length, 0);
+  assert.equal(ctrl.getState().score.blackScore, 6); // 5 wall + B@(4,4)
+  ctrl.toggleDeadGroup(1);
+  assert.deepEqual(ctrl.getState().deadStones, [1]);
+  ctrl.clearDeadStones();
+  assert.equal(ctrl.getState().deadStones.length, 0);
+  ctrl.toggleDeadGroup(1);
+
+  // Accept score finalizes gameover with dead-stone-adjusted winner
+  ctrl.acceptScore();
+  const fin = ctrl.getState();
+  assert.equal(fin.status, "gameover");
+  assert.equal(fin.resultInfo.winner, BLACK);
+  assert.equal(fin.resultInfo.deadStonesCount, 1);
+  assert.ok(fin.resultInfo.summary.includes("1 dead stone removed"));
+
+  await ctrl.dispose();
+});
+
+test("KataGoPlayer auto-resigns after 3 consecutive low-winrate moves and respects autoResign='off'", async () => {
+  const origSearch = sharedAiWorker.search;
+  try {
+    let mockWr = 0.01;
+    let mockLead = -15.0;
+    sharedAiWorker.search = async () => ({
+      action: 0,
+      blackWinrate: mockWr,
+      blackScoreLead: mockLead,
+      topMoves: [],
+      simsCompleted: 1,
+      backend: "Mock",
+    });
+
+    const p = new KataGoPlayer({
+      id: "katago-b10c128",
+      name: "KataGo b10c128",
+      shortName: "KataGo b10c128",
+      defaultSims: 1,
+    });
+    p.modelKey = "mock-key";
+    p.color = BLACK;
+    p.config = { sims: 1, autoResign: "on" };
+
+    // Below minMoves (20 on 9x9) -> never resigns
+    const early = await p.chooseMove({ boardSize: 9, moveCount: 10 });
+    assert.equal(early.action, 0);
+
+    // 3 consecutive losing moves past minMoves -> resigns on 3rd
+    assert.equal((await p.chooseMove({ boardSize: 9, moveCount: 22 })).action, 0);
+    assert.equal((await p.chooseMove({ boardSize: 9, moveCount: 24 })).action, 0);
+    const third = await p.chooseMove({ boardSize: 9, moveCount: 26 });
+    assert.equal(third.action, "resign");
+
+    // Undo resets streak (moveCount <= _lastMoveCount)
+    assert.equal((await p.chooseMove({ boardSize: 9, moveCount: 22 })).action, 0);
+    assert.equal((await p.chooseMove({ boardSize: 9, moveCount: 24 })).action, 0);
+    assert.equal((await p.chooseMove({ boardSize: 9, moveCount: 26 })).action, "resign");
+
+    // autoResign="off" plays on regardless
+    p.config = { sims: 1, autoResign: "off" };
+    for (let mc = 28; mc <= 36; mc += 2) {
+      assert.equal((await p.chooseMove({ boardSize: 9, moveCount: mc })).action, 0);
+    }
+  } finally {
+    sharedAiWorker.search = origSearch;
   }
 });

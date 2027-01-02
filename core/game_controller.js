@@ -8,14 +8,15 @@ import {
   WHITE,
   GoBoard,
   actionToGtp,
+  detectDeadStonesFromOwnership,
   exportSgf as boardExportSgf,
 } from "./go_board.js";
 import { normalizeAnalysis } from "./player_interface.js";
 
-function formatFinalResult(board, resignedBy) {
+function formatFinalResult(board, resignedBy, deadStones = null) {
   if (resignedBy === BLACK) return "W+R";
   if (resignedBy === WHITE) return "B+R";
-  const { winner, blackScore, whiteScore } = board.computeScoreAndOwnership();
+  const { winner, blackScore, whiteScore } = board.computeScoreAndOwnership(deadStones);
   if (winner === 0) return "0";
   const diff = Math.abs(blackScore - whiteScore);
   const diffStr = Number.isInteger(diff) ? String(diff) : diff.toFixed(1);
@@ -26,9 +27,12 @@ function formatPoints(v) {
   return Number.isInteger(v) ? String(v) : v.toFixed(1);
 }
 
-function buildResultInfo(board, resignedBy, blackName, whiteName) {
-  const score = board.computeScoreAndOwnership();
-  const shortCode = formatFinalResult(board, resignedBy);
+function buildResultInfo(board, resignedBy, blackName, whiteName, deadStones = null) {
+  const score = board.computeScoreAndOwnership(deadStones);
+  const deadBlackCount = score.deadBlackCount || 0;
+  const deadWhiteCount = score.deadWhiteCount || 0;
+  const deadStonesCount = deadBlackCount + deadWhiteCount;
+  const shortCode = formatFinalResult(board, resignedBy, deadStones);
   let winner = 0;
   let loser = 0;
   let reason = "draw";
@@ -53,6 +57,10 @@ function buildResultInfo(board, resignedBy, blackName, whiteName) {
   const loserColorName = loser === BLACK ? "Black" : loser === WHITE ? "White" : null;
   const winnerName = winner === BLACK ? blackName : winner === WHITE ? whiteName : null;
   const loserName = loser === BLACK ? blackName : loser === WHITE ? whiteName : null;
+  const deadSuffix =
+    deadStonesCount > 0
+      ? ` · ${deadStonesCount} dead stone${deadStonesCount === 1 ? "" : "s"} removed`
+      : "";
 
   let headline;
   let summary;
@@ -61,10 +69,10 @@ function buildResultInfo(board, resignedBy, blackName, whiteName) {
     summary = `${winnerColorName} (${winnerName}) won after ${loserColorName} (${loserName}) resigned`;
   } else if (reason === "score") {
     headline = `${winnerColorName} Wins by ${formatPoints(margin)} pts`;
-    summary = `${winnerColorName} (${winnerName}) defeated ${loserColorName} (${loserName}) — ${score.blackScore.toFixed(1)} to ${score.whiteScore.toFixed(1)}`;
+    summary = `${winnerColorName} (${winnerName}) defeated ${loserColorName} (${loserName}) — ${score.blackScore.toFixed(1)} to ${score.whiteScore.toFixed(1)}${deadSuffix}`;
   } else {
     headline = "Draw (Jigo)";
-    summary = `Black (${blackName}) tied White (${whiteName}) — ${score.blackScore.toFixed(1)} to ${score.whiteScore.toFixed(1)}`;
+    summary = `Black (${blackName}) tied White (${whiteName}) — ${score.blackScore.toFixed(1)} to ${score.whiteScore.toFixed(1)}${deadSuffix}`;
   }
 
   return {
@@ -75,6 +83,9 @@ function buildResultInfo(board, resignedBy, blackName, whiteName) {
     shortCode,
     blackScore: score.blackScore,
     whiteScore: score.whiteScore,
+    deadBlackCount,
+    deadWhiteCount,
+    deadStonesCount,
     komi: board.komi,
     blackName,
     whiteName,
@@ -88,9 +99,10 @@ function buildResultInfo(board, resignedBy, blackName, whiteName) {
 }
 
 export class GameController extends EventTarget {
-  constructor(registry) {
+  constructor(registry, options = {}) {
     super();
     this.registry = registry;
+    this.positionEvaluator = options.positionEvaluator || null;
     this.board = new GoBoard(19, 7.5);
     this.players = { [BLACK]: null, [WHITE]: null };
     this.playerSpecs = {
@@ -100,10 +112,12 @@ export class GameController extends EventTarget {
     this.snapshots = [this.board.toSnapshot()];
     // analysisHistory[ply] holds the analysis produced BEFORE playing move ply (at ply 0 -> before move 1)
     this.analysisHistory = [null];
-    this.status = "idle"; // idle | playing | paused | thinking | gameover
+    this.status = "idle"; // idle | playing | paused | thinking | scoring | gameover
     this.resignedBy = null;
     this.lastResultText = "";
     this.resultInfo = null;
+    this.deadStones = new Set();
+    this.scoringMeta = null;
     this.lastThinking = null;
     this.lastError = null;
     this.activeAbort = null;
@@ -127,13 +141,18 @@ export class GameController extends EventTarget {
   }
 
   _finalizeGame(resignedBy) {
+    if (resignedBy !== null) {
+      this.deadStones = new Set();
+    }
+    this.scoringMeta = null;
     this.resignedBy = resignedBy;
     this.status = "gameover";
     const info = buildResultInfo(
       this.board,
       resignedBy,
       this._playerDisplayName(BLACK),
-      this._playerDisplayName(WHITE)
+      this._playerDisplayName(WHITE),
+      resignedBy === null ? this.deadStones : null
     );
     this.resultInfo = info;
     this.lastResultText = info.shortCode;
@@ -141,14 +160,14 @@ export class GameController extends EventTarget {
       resignedBy,
       resultText: this.lastResultText,
       resultInfo: info,
-      score: this.board.computeScoreAndOwnership(),
+      score: this.board.computeScoreAndOwnership(resignedBy === null ? this.deadStones : null),
     });
     this._emitState();
   }
 
   getState() {
     const board = this.board;
-    const score = board.computeScoreAndOwnership();
+    const score = board.computeScoreAndOwnership(this.deadStones);
     const currentSpec = this.playerSpecs[board.toPlay];
     const currentDesc = this.registry.get(currentSpec?.id);
     return {
@@ -164,6 +183,8 @@ export class GameController extends EventTarget {
       resignedBy: this.resignedBy,
       resultText: this.lastResultText,
       resultInfo: this.status === "gameover" ? this.resultInfo : null,
+      deadStones: Array.from(this.deadStones),
+      scoringMeta: this.status === "scoring" && this.scoringMeta ? { ...this.scoringMeta } : null,
       score,
       isHumanTurn:
         this.status === "playing" &&
@@ -231,6 +252,8 @@ export class GameController extends EventTarget {
     this.resignedBy = null;
     this.lastResultText = "";
     this.resultInfo = null;
+    this.deadStones = new Set();
+    this.scoringMeta = null;
 
     const n = boardSize ?? this.board.boardSize;
     const k = komi ?? this.board.komi;
@@ -322,6 +345,8 @@ export class GameController extends EventTarget {
     };
     this._cancelActiveTurn();
     this.lastError = null;
+    this.deadStones = new Set();
+    this.scoringMeta = null;
     this.playerSpecs = { [BLACK]: blackSpec, [WHITE]: whiteSpec };
     await this._disposePlayer(BLACK);
     await this._disposePlayer(WHITE);
@@ -345,7 +370,7 @@ export class GameController extends EventTarget {
   }
 
   playHumanMove(action) {
-    if (this.board.gameOver || this.resignedBy !== null) return false;
+    if (this.board.gameOver || this.resignedBy !== null || this.status === "scoring") return false;
     const color = this.board.toPlay;
     if (!this._isHumanColor(color)) return false;
     const player = this.players[color];
@@ -365,6 +390,8 @@ export class GameController extends EventTarget {
         : WHITE
       : this.board.toPlay;
     this._cancelActiveTurn();
+    this.deadStones = new Set();
+    this.scoringMeta = null;
     this._finalizeGame(color);
   }
 
@@ -372,6 +399,8 @@ export class GameController extends EventTarget {
     if (this.snapshots.length <= 1) return;
     this._cancelActiveTurn();
     this.lastError = null;
+    this.deadStones = new Set();
+    this.scoringMeta = null;
 
     if (this.resignedBy !== null) {
       this.resignedBy = null;
@@ -406,14 +435,14 @@ export class GameController extends EventTarget {
   }
 
   pause() {
-    if (this.status === "gameover" || this.status === "paused") return;
+    if (this.status === "gameover" || this.status === "paused" || this.status === "scoring") return;
     this._cancelActiveTurn();
     this.status = "paused";
     this._emitState();
   }
 
   resume() {
-    if (this.board.gameOver || this.resignedBy !== null) return;
+    if (this.board.gameOver || this.resignedBy !== null || this.status === "scoring") return;
     this.lastError = null;
     this.status = "playing";
     this._emitState();
@@ -421,14 +450,195 @@ export class GameController extends EventTarget {
   }
 
   async stepOnce() {
-    if (this.board.gameOver || this.resignedBy !== null) return;
+    if (this.board.gameOver || this.resignedBy !== null || this.status === "scoring") return;
     if (this.status === "thinking") return;
     this.lastError = null;
     await this._runTurn({ singleStep: true });
   }
 
+  _pickEstimatorPlayer() {
+    const rank = {
+      "katago-b28c512nbt": 3,
+      "katago-b12c192": 2,
+      "katago-b10c128": 1,
+    };
+    const candidates = [];
+    for (const color of [this.board.toPlay, this.board.toPlay === BLACK ? WHITE : BLACK]) {
+      const player = this.players[color];
+      if (!player || typeof player.evaluatePosition !== "function") continue;
+      const specId = this.playerSpecs[color]?.id || "";
+      const desc = this.registry.get(specId);
+      candidates.push({
+        color,
+        player,
+        priority: rank[specId] ?? 0,
+        name: desc?.shortName || desc?.name || "KataGo",
+      });
+    }
+    candidates.sort((a, b) => b.priority - a.priority);
+    return candidates[0] || null;
+  }
+
+  async _estimateDeadStonesForCurrentBoard(token, { signal } = {}) {
+    const snap = this.board.toSnapshot();
+    const estimator = this._pickEstimatorPlayer();
+    let evalRes = null;
+    let estimatorName = null;
+
+    try {
+      if (estimator) {
+        estimatorName = estimator.name;
+        evalRes = await estimator.player.evaluatePosition(snap, { signal });
+      } else if (this.positionEvaluator) {
+        evalRes = await this.positionEvaluator(snap, {
+          signal,
+          onStatus: (statusInfo) => {
+            if (token !== this.turnToken || this._disposed) return;
+            this.lastThinking = {
+              color: this.board.toPlay,
+              playerName: "KataGo",
+              ...statusInfo,
+            };
+            this._emit("thinking", this.lastThinking);
+          },
+        });
+        estimatorName = evalRes?.estimatorName || "KataGo b10c128";
+      }
+    } catch {
+      evalRes = null;
+    }
+
+    if (token !== this.turnToken || this._disposed || signal?.aborted) {
+      return null;
+    }
+
+    if (evalRes?.blackOwnership) {
+      return {
+        deadStones: detectDeadStonesFromOwnership(this.board, evalRes.blackOwnership, 0.5),
+        source: "katago",
+        estimatorName: evalRes.estimatorName || estimatorName || "KataGo",
+        blackWinrate: evalRes.blackWinrate,
+        blackScoreLead: evalRes.blackScoreLead,
+        blackOwnership: evalRes.blackOwnership,
+        backend: evalRes.backend || null,
+      };
+    }
+
+    const latestOwn = this.analysisHistory[this.analysisHistory.length - 1]?.blackOwnership;
+    if (latestOwn) {
+      return {
+        deadStones: detectDeadStonesFromOwnership(this.board, latestOwn, 0.5),
+        source: "cached",
+        estimatorName: this.analysisHistory[this.analysisHistory.length - 1]?.playerName || "KataGo",
+      };
+    }
+
+    return {
+      deadStones: new Set(),
+      source: "manual",
+      estimatorName: null,
+    };
+  }
+
+  async enterScoringPhase({ fromGameOver = false } = {}) {
+    if (this._disposed || this.resignedBy !== null) return;
+    if (!fromGameOver && this.status === "gameover") return;
+
+    this._cancelActiveTurn();
+    this.lastError = null;
+    const token = ++this.turnToken;
+    const abort = new AbortController();
+    this.activeAbort = abort;
+
+    this.deadStones = new Set();
+    this.status = "scoring";
+    this.scoringMeta = {
+      source: "manual",
+      estimating: true,
+      enteredFromGameOver: fromGameOver,
+      estimatorName: null,
+      manuallyEdited: false,
+    };
+    this._emitState();
+
+    const est = await this._estimateDeadStonesForCurrentBoard(token, { signal: abort.signal });
+    if (!est || token !== this.turnToken || this._disposed || this.status !== "scoring") {
+      return;
+    }
+    this.activeAbort = null;
+    this.lastThinking = null;
+    this.deadStones = est.deadStones;
+    this.scoringMeta = {
+      source: est.source,
+      estimating: false,
+      enteredFromGameOver: fromGameOver,
+      estimatorName: est.estimatorName,
+      manuallyEdited: false,
+    };
+    this._emitState();
+  }
+
+  toggleDeadGroup(action) {
+    if (this.status !== "scoring") return false;
+    const chain = this.board.getGroupStones(action);
+    if (chain.length === 0) return false;
+    const markDead = !chain.every((pos) => this.deadStones.has(pos));
+    for (const pos of chain) {
+      if (markDead) this.deadStones.add(pos);
+      else this.deadStones.delete(pos);
+    }
+    if (this.scoringMeta) {
+      this.scoringMeta = { ...this.scoringMeta, manuallyEdited: true };
+    }
+    this._emitState();
+    return true;
+  }
+
+  clearDeadStones() {
+    if (this.status !== "scoring") return;
+    this.deadStones = new Set();
+    if (this.scoringMeta) {
+      this.scoringMeta = { ...this.scoringMeta, manuallyEdited: true };
+    }
+    this._emitState();
+  }
+
+  acceptScore() {
+    if (this.status !== "scoring") return;
+    this._cancelActiveTurn();
+    this.scoringMeta = null;
+    this._finalizeGame(null);
+  }
+
+  resumeFromScoring() {
+    if (this.status !== "scoring") return;
+    this._cancelActiveTurn();
+    this.deadStones = new Set();
+    this.scoringMeta = null;
+    this.lastError = null;
+
+    if (this.board.gameOver && this.snapshots.length > 1) {
+      const isHva = this._isHumanColor(BLACK) !== this._isHumanColor(WHITE);
+      this.snapshots.length = this.snapshots.length - 1;
+      this.analysisHistory.length = this.snapshots.length;
+      this.board = GoBoard.fromSnapshot(this.snapshots[this.snapshots.length - 1]);
+      if (isHva && !this._isHumanColor(this.board.toPlay) && this.snapshots.length > 1) {
+        this.snapshots.length = this.snapshots.length - 1;
+        this.analysisHistory.length = this.snapshots.length;
+        this.board = GoBoard.fromSnapshot(this.snapshots[this.snapshots.length - 1]);
+      }
+    }
+
+    const resumeNow = !this.isAiVsAi && !this.board.gameOver;
+    this.status = resumeNow ? "playing" : "paused";
+    this._emitState();
+    if (resumeNow) {
+      this._runTurn();
+    }
+  }
+
   async _runTurn({ singleStep = false } = {}) {
-    if (this._disposed || this.board.gameOver || this.resignedBy !== null) return;
+    if (this._disposed || this.board.gameOver || this.resignedBy !== null || this.status === "scoring") return;
     if (this._loopRunning && !singleStep) return;
 
     const color = this.board.toPlay;
@@ -480,6 +690,19 @@ export class GameController extends EventTarget {
       if (!result) return;
 
       if (result.action === "resign") {
+        const resignAnalysis = normalizeAnalysis(result.analysis, {
+          playerName: desc?.shortName || desc?.name || null,
+          backend: result.analysis?.backend || null,
+        });
+        if (resignAnalysis) {
+          const curPly = this.snapshots.length - 1;
+          this.analysisHistory[curPly] = {
+            ...resignAnalysis,
+            forPly: curPly,
+            forColor: color,
+            showCandidatesOnBoard: false,
+          };
+        }
         this._finalizeGame(color);
         return;
       }
@@ -533,7 +756,16 @@ export class GameController extends EventTarget {
       });
 
       if (this.board.gameOver) {
-        this._finalizeGame(null);
+        if (!this._isHumanColor(BLACK) && !this._isHumanColor(WHITE)) {
+          const est = await this._estimateDeadStonesForCurrentBoard(token, { signal: abort.signal });
+          if (token !== this.turnToken || this._disposed || abort.signal.aborted) {
+            return;
+          }
+          this.deadStones = est ? est.deadStones : new Set();
+          this._finalizeGame(null);
+          return;
+        }
+        await this.enterScoringPhase({ fromGameOver: true });
         return;
       }
 

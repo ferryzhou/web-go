@@ -3,7 +3,7 @@
  * exclusively for KataGo ONNX models (supports both gobanlens and kaya/katago-onnx schemas).
  */
 
-import { GoBoard } from "../core/go_board.js";
+import { BLACK, GoBoard } from "../core/go_board.js";
 import {
   AZGO_FEATURE_PLANES,
   decodeAzgoOutputs,
@@ -569,6 +569,50 @@ self.addEventListener("message", async (ev) => {
         return;
       }
       post({ type: "result", requestId, result: { ...res, backend: entry.backend } });
+      return;
+    }
+
+    if (msg.type === "evaluate") {
+      const board = GoBoard.fromSnapshot(msg.snapshot);
+      const entry = sessionCache.get(msg.modelKey);
+      if (!entry) {
+        throw new Error(`Model session not initialized: ${msg.modelKey}`);
+      }
+
+      const evalFn =
+        entry.schema === "azgo"
+          ? (boards) => evalAzgoBatch(entry, boards)
+          : (boards) => evalKataGoBatch(entry, boards);
+      const [ev] = await evalFn([board]);
+      if (cancelledIds.has(requestId)) {
+        cancelledIds.delete(requestId);
+        post({ type: "cancelled", requestId });
+        return;
+      }
+
+      const sign = board.toPlay === BLACK ? 1.0 : -1.0;
+      const wrPla = Math.max(0, Math.min(1, ev.value * 0.5 + 0.5));
+      const blackWinrate = board.toPlay === BLACK ? wrPla : 1.0 - wrPla;
+      const blackScoreLead = ev.scoreLead != null ? ev.scoreLead * sign : null;
+      let blackOwnership = null;
+      if (ev.ownership) {
+        blackOwnership = new Float32Array(ev.ownership.length);
+        for (let i = 0; i < ev.ownership.length; i++) {
+          blackOwnership[i] = Math.max(-1, Math.min(1, ev.ownership[i] * sign));
+        }
+      }
+
+      cancelledIds.delete(requestId);
+      post({
+        type: "result",
+        requestId,
+        result: {
+          blackWinrate,
+          blackScoreLead,
+          blackOwnership,
+          backend: entry.backend,
+        },
+      });
       return;
     }
   } catch (err) {

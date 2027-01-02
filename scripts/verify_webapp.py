@@ -223,8 +223,8 @@ def main():
             time.sleep(0.3)
             page.screenshot(path=str(SCRATCH_DIR / "webgo_b28_19x19_dark.png"), full_page=True)
 
-            # 4. Game Over WIN/LOSS card (Resign + 9x9 double-pass) & Mobile 390px overflow check
-            print("[4/4] Testing Resign & Scored Game Over WIN/LOSS cards + 390px mobile viewport ...")
+            # 4. Game Over WIN/LOSS card (Resign + 9x9 double-pass scoring)
+            print("[4/5] Testing Resign & Double-Pass Interactive Scoring Card ...")
             page.locator("#btn-resign").click()
             page.wait_for_selector("#banner-gameover.visible", timeout=5000)
             r_head = page.locator("#go-headline").inner_text()
@@ -236,7 +236,7 @@ def main():
             assert r_head == "White Wins by Resignation" and r_b == "LOSS" and r_w == "WIN"
             assert slot_b == "LOSS" and slot_w == "WIN"
 
-            # Scored 9x9 Human vs Human double-pass
+            # Double-pass on 9x9 Human vs Human -> enters Dead-Stone Scoring -> Accept Score
             page.locator("#size-9").click()
             page.locator("#select-black").select_option("human")
             page.locator("#select-white").select_option("human")
@@ -249,12 +249,80 @@ def main():
             page.locator("#btn-pass").click()
             wait_for_move_count(page, 3, timeout_s=10)
             page.locator("#btn-pass").click()
+            page.wait_for_selector("#banner-scoring.visible", timeout=10000)
+            page.wait_for_function(
+                "() => !document.querySelector('#btn-accept-score')?.disabled",
+                timeout=90000,
+            )
+            if page.locator("#btn-clear-dead").is_enabled():
+                page.locator("#btn-clear-dead").click()
+                time.sleep(0.2)
+            page.locator("#btn-accept-score").click()
             page.wait_for_selector("#banner-gameover.visible", timeout=10000)
             s_head = page.locator("#go-headline").inner_text()
             s_b = page.locator("#go-black-badge").inner_text().strip()
             s_w = page.locator("#go-white-badge").inner_text().strip()
             print(f"  Scored 9x9 card: headline={s_head!r}, badges=({s_b},{s_w})")
-            assert s_b == "LOSS" and s_w == "WIN" and "White Wins" in s_head
+            assert s_b == "LOSS" and s_w == "WIN" and "White Wins by 7.5 pts" in s_head
+
+            # 5. Real KataGo dead-stone detection via Score Now on 9x9
+            print("[5/5] Testing Score Now + Real KataGo Dead-Stone Detection + Group Toggle + Mobile ...")
+            page.locator("#size-9").click()
+            page.locator("#select-black").select_option("human")
+            page.locator("#select-white").select_option("human")
+            page.locator("#btn-start").click()
+            wait_for_human_turn(page, 81, timeout_s=20)
+
+            # Build a clear 9x9 position: Black encloses top-left (A9..C8) trapping dead White stone at A9,
+            # while White encloses a small bottom-right corner (F1..J3).
+            moves_seq = [
+                "D9", "F1",
+                "D8", "F2",
+                "D7", "F3",
+                "C7", "G3",
+                "B7", "H3",
+                "A7", "J3",
+                "E5", "A9",  # White invades A9 inside Black's solid corner -> dead!
+            ]
+            for i, mv in enumerate(moves_seq, 1):
+                page.locator(f"#goban-container svg [data-coord='{mv}']").click()
+                wait_for_move_count(page, i, timeout_s=10)
+
+            page.locator("#btn-score-now").click()
+            page.wait_for_selector("#banner-scoring.visible", timeout=10000)
+            page.wait_for_function(
+                "() => !document.querySelector('#btn-accept-score')?.disabled",
+                timeout=90000,
+            )
+            sc_summary = page.locator("#scoring-summary").inner_text()
+            sc_black_dead = page.locator("#scoring-black-score").inner_text()
+            sc_lead_dead = page.locator("#scoring-lead-code").inner_text()
+            print(f"  Scoring auto-detect: summary={sc_summary!r}, B={sc_black_dead}, lead={sc_lead_dead}")
+            assert "dead stone" in sc_summary.lower() and "no dead stones" not in sc_summary.lower(), (
+                f"Expected KataGo to auto-detect dead stone A9, got: {sc_summary}"
+            )
+            page.screenshot(path=str(SCRATCH_DIR / "webgo_scoring_dark.png"), full_page=True)
+
+            # Toggle A9 alive -> Black score should drop immediately; toggle dead again -> restored
+            page.locator("#goban-container svg [data-coord='A9']").click()
+            time.sleep(0.25)
+            sc_black_alive = page.locator("#scoring-black-score").inner_text()
+            print(f"  After toggling A9 alive: B={sc_black_alive} (was {sc_black_dead})")
+            b_dead_val = float(sc_black_dead.split()[0])
+            b_alive_val = float(sc_black_alive.split()[0])
+            assert b_alive_val < b_dead_val, (
+                f"Expected Black score to drop when A9 toggled alive ({b_dead_val} -> {b_alive_val})"
+            )
+            page.locator("#goban-container svg [data-coord='A9']").click()
+            time.sleep(0.2)
+            assert page.locator("#scoring-black-score").inner_text() == sc_black_dead
+
+            page.locator("#btn-accept-score").click()
+            page.wait_for_selector("#banner-gameover.visible", timeout=10000)
+            go_head = page.locator("#go-headline").inner_text()
+            go_sum = page.locator("#banner-gameover-text").inner_text()
+            print(f"  Finalized dead-stone result: headline={go_head!r}, summary={go_sum!r}")
+            assert "dead removed" in page.locator("#turn-secondary").inner_text() or "dead stone" in go_sum
             page.screenshot(path=str(SCRATCH_DIR / "webgo_gameover_dark.png"), full_page=True)
 
             # 5. Bundled Mini-AZGo 11x11 (b6c64) preset, multi-turn gameplay & ownership

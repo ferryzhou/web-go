@@ -3,7 +3,22 @@
  * Zero DOM dependencies — runs in both Web Workers and Node.js.
  */
 
-import { BLACK, actionToGtp } from "./go_board.js";
+import { BLACK, actionToGtp, detectDeadStonesFromOwnership } from "./go_board.js";
+
+function scoreTerminalForToPlay(board, rootDeadStones, rootGrid) {
+  let activeDead = null;
+  if (rootDeadStones && rootDeadStones.size > 0 && rootGrid) {
+    const filtered = [];
+    for (const pos of rootDeadStones) {
+      if (board.grid[pos] !== 0 && board.grid[pos] === rootGrid[pos]) {
+        filtered.push(pos);
+      }
+    }
+    if (filtered.length > 0) activeDead = filtered;
+  }
+  const { winner } = board.computeScoreAndOwnership(activeDead);
+  return winner === board.toPlay ? 1.0 : winner !== 0 ? -1.0 : 0.0;
+}
 
 function computeCpuct(parentVisits, cInit, cBase) {
   return cInit + Math.log((1.0 + parentVisits + cBase) / cBase);
@@ -216,12 +231,13 @@ export async function runBatchedPuctMcts(rootBoard, evaluateBatch, options = {})
     return bestEdge;
   };
 
+  let rootDeadStones = null;
+
   const expandNode = (nodeIdx, board, policyLogits, nnValue) => {
     const node = nodes[nodeIdx];
     if (node.expanded) return;
     if (board.gameOver) {
-      const { winner } = board.computeScoreAndOwnership();
-      const tv = winner === board.toPlay ? 1.0 : winner !== 0 ? -1.0 : 0.0;
+      const tv = scoreTerminalForToPlay(board, rootDeadStones, rootBoard.grid);
       node.expanded = true;
       node.terminal = true;
       node.terminalValue = tv;
@@ -353,8 +369,7 @@ export async function runBatchedPuctMcts(rootBoard, evaluateBatch, options = {})
       }
       if (curBoard.gameOver) {
         undoVirtualLoss(path);
-        const { winner } = curBoard.computeScoreAndOwnership();
-        const tv = winner === curBoard.toPlay ? 1.0 : winner !== 0 ? -1.0 : 0.0;
+        const tv = scoreTerminalForToPlay(curBoard, rootDeadStones, rootBoard.grid);
         const nd = nodes[cur];
         nd.expanded = true;
         nd.terminal = true;
@@ -393,6 +408,10 @@ export async function runBatchedPuctMcts(rootBoard, evaluateBatch, options = {})
       if (pl.nodeIdx === 0) {
         rootOwnership = ev.ownership || null;
         rootScoreLead = ev.scoreLead != null ? ev.scoreLead : null;
+        if (rootOwnership) {
+          const rootBlackOwn = toBlackOwnership(rootOwnership, rootColor);
+          rootDeadStones = detectDeadStonesFromOwnership(rootBoard, rootBlackOwn, 0.5);
+        }
       }
     }
 

@@ -7,7 +7,7 @@
 
 import { BLACK, WHITE, GoBoard, actionToGtp } from "../core/go_board.js";
 import { GameController } from "../core/game_controller.js";
-import { QUICK_PRESETS, createDefaultRegistry } from "../players/register_players.js";
+import { QUICK_PRESETS, createDefaultPositionEvaluator, createDefaultRegistry } from "../players/register_players.js";
 import { AnalysisView } from "./analysis_view.js";
 import { BoardView } from "./board_view.js";
 
@@ -69,11 +69,17 @@ let showOwnership = false;
 
 const sound = new SoundPlayer();
 const registry = createDefaultRegistry((color) => customModels[color]);
-const controller = new GameController(registry);
+const controller = new GameController(registry, {
+  positionEvaluator: createDefaultPositionEvaluator(),
+});
 
 const boardView = new BoardView(el("goban-container"), {
   onIntersectionClick: (action) => {
     if (viewPly !== null) return;
+    if (controller.getState().status === "scoring") {
+      controller.toggleDeadGroup(action);
+      return;
+    }
     controller.playHumanMove(action);
   },
 });
@@ -415,10 +421,43 @@ function renderGameOverCard(ri) {
   applyOutcomePill(el("go-white-badge"), wOutcome);
 }
 
+function renderScoringCard(st) {
+  const sc = st.score;
+  const meta = st.scoringMeta || {};
+  const diff = sc.blackScore - sc.whiteScore;
+  const absDiff = Math.abs(diff);
+  const diffStr = Number.isInteger(absDiff) ? String(absDiff) : absDiff.toFixed(1);
+  const code = sc.winner === 0 ? "0" : `${sc.winner === BLACK ? "B" : "W"}+${diffStr}`;
+  el("scoring-lead-code").textContent = meta.estimating ? "…" : code;
+  el("scoring-black-score").textContent = `${sc.blackScore.toFixed(1)} pts`;
+  el("scoring-white-score").textContent = `${sc.whiteScore.toFixed(1)} pts (komi ${st.snapshot.komi})`;
+
+  const deadCount = (sc.deadBlackCount || 0) + (sc.deadWhiteCount || 0);
+  if (meta.estimating) {
+    el("scoring-summary").textContent = "Estimating dead stones with KataGo…";
+  } else {
+    const deadPhrase =
+      deadCount === 0
+        ? "No dead stones marked"
+        : `${deadCount} dead stone${deadCount === 1 ? "" : "s"} marked`;
+    const sourcePhrase =
+      meta.source === "katago"
+        ? ` by ${meta.estimatorName || "KataGo"}`
+        : meta.source === "cached"
+        ? ` from last ${meta.estimatorName || "KataGo"} analysis`
+        : "";
+    el("scoring-summary").textContent = `${deadPhrase}${sourcePhrase} · Click any stone group to toggle alive/dead.`;
+  }
+
+  el("btn-accept-score").disabled = Boolean(meta.estimating);
+  el("btn-clear-dead").disabled = Boolean(meta.estimating) || deadCount === 0;
+}
+
 function renderState(st) {
   const livePly = st.snapshots.length - 1;
   const shownPly = viewPly !== null ? Math.min(viewPly, livePly) : livePly;
   const isReviewing = viewPly !== null && shownPly < livePly;
+  const isScoring = !isReviewing && st.status === "scoring";
   const shownSnap = st.snapshots[shownPly];
   const shownBoard = GoBoard.fromSnapshot(shownSnap);
   const shownScore = isReviewing ? shownBoard.computeScoreAndOwnership() : st.score;
@@ -435,12 +474,33 @@ function renderState(st) {
       ri.winner === 0
         ? "Game Over — Draw (0)"
         : `${ri.winnerColorName} (${ri.winnerName}) Wins — ${ri.shortCode}`;
+    const deadNote =
+      ri.reason !== "resign" && ri.deadStonesCount > 0
+        ? ` · ${ri.deadStonesCount} dead removed`
+        : "";
     sec.textContent =
       ri.reason === "resign"
         ? `${ri.loserColorName} (${ri.loserName}) resigned`
-        : `Black ${ri.blackScore.toFixed(1)} · White ${ri.whiteScore.toFixed(1)} (komi ${ri.komi})`;
+        : `Black ${ri.blackScore.toFixed(1)} · White ${ri.whiteScore.toFixed(1)} (komi ${ri.komi})${deadNote}`;
     el("turn-spinner").style.display = "none";
     el("download-progress-wrap").style.display = "none";
+  } else if (isScoring) {
+    chip.className = `stone-chip ${shownScore.winner === BLACK ? "black" : shownScore.winner === WHITE ? "white" : "draw"}`;
+    primary.textContent = "Dead-Stone Scoring";
+    if (st.scoringMeta?.estimating) {
+      if (st.thinking) {
+        renderThinkingBanner(st.thinking);
+      } else {
+        sec.textContent = "Estimating dead stones with KataGo…";
+        el("turn-spinner").style.display = "inline-block";
+        el("download-progress-wrap").style.display = "none";
+      }
+    } else {
+      const deadCount = (shownScore.deadBlackCount || 0) + (shownScore.deadWhiteCount || 0);
+      sec.textContent = `${deadCount} dead stone${deadCount === 1 ? "" : "s"} marked · Click any stone group to toggle`;
+      el("turn-spinner").style.display = "none";
+      el("download-progress-wrap").style.display = "none";
+    }
   } else {
     chip.className = `stone-chip ${shownSnap.toPlay === BLACK ? "black" : "white"}`;
     if (isReviewing) {
@@ -497,6 +557,12 @@ function renderState(st) {
     el("banner-review-text").textContent = `Viewing historical move ${shownPly} of ${livePly}.`;
   }
 
+  const scoringBanner = el("banner-scoring");
+  scoringBanner.classList.toggle("visible", isScoring);
+  if (isScoring) {
+    renderScoringCard(st);
+  }
+
   const goBanner = el("banner-gameover");
   goBanner.classList.toggle("visible", !isReviewing && Boolean(ri));
   if (ri) {
@@ -513,10 +579,12 @@ function renderState(st) {
     snapshot: shownSnap,
     analysis: shownAnalysis,
     finalScore: shownScore,
+    deadStones: isReviewing ? [] : st.deadStones,
     showMoveNumbers,
     showTopMoves: showTopMoves && (!isReviewing || Boolean(st.analysisHistory[shownPly])),
     showOwnership,
     isGameOver: !isReviewing && st.status === "gameover" && st.resignedBy === null,
+    isScoring,
     interactive: !isReviewing && st.isHumanTurn,
   });
 
@@ -528,16 +596,19 @@ function renderState(st) {
 
   renderMoveHistory(st, shownPly);
 
-  const canActHuman = !isReviewing && st.isHumanTurn && st.status !== "gameover";
+  const canActHuman = !isReviewing && st.isHumanTurn && st.status !== "gameover" && st.status !== "scoring";
   el("btn-pass").disabled = !canActHuman;
+  el("btn-score-now").disabled = isReviewing || st.status === "gameover" || st.status === "scoring" || st.status === "idle";
   el("btn-resign").disabled = isReviewing || st.status === "gameover";
   el("btn-undo").disabled = st.snapshots.length <= 1;
 
   const isPaused = st.status === "paused";
   const showAiControls = st.isAiVsAi || st.status === "paused" || st.status === "thinking";
-  el("btn-pause-resume").style.display = showAiControls && st.status !== "gameover" ? "inline-flex" : "none";
+  el("btn-pause-resume").style.display =
+    showAiControls && st.status !== "gameover" && st.status !== "scoring" ? "inline-flex" : "none";
   el("btn-pause-resume").textContent = isPaused ? "Resume" : "Pause";
-  el("btn-step").style.display = showAiControls && st.status !== "gameover" ? "inline-flex" : "none";
+  el("btn-step").style.display =
+    showAiControls && st.status !== "gameover" && st.status !== "scoring" ? "inline-flex" : "none";
   el("btn-step").disabled = st.status === "thinking";
 }
 
@@ -574,6 +645,13 @@ function wireEvents() {
   el("btn-new-game").addEventListener("click", () => startNewGame());
   el("btn-play-again").addEventListener("click", () => startNewGame());
   el("btn-pass").addEventListener("click", () => controller.playHumanMove("pass"));
+  el("btn-score-now").addEventListener("click", () => {
+    viewPly = null;
+    controller.enterScoringPhase({ fromGameOver: false });
+  });
+  el("btn-accept-score").addEventListener("click", () => controller.acceptScore());
+  el("btn-resume-scoring").addEventListener("click", () => controller.resumeFromScoring());
+  el("btn-clear-dead").addEventListener("click", () => controller.clearDeadStones());
   el("btn-undo").addEventListener("click", () => {
     viewPly = null;
     controller.undo();

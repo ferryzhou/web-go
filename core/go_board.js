@@ -409,12 +409,64 @@ export class GoBoard {
   }
 
   /**
-   * Exact Tromp-Taylor / Chinese Area Scoring.
+   * Return all stone indices orthogonally connected to `pos`, or [] if empty/out of range.
+   */
+  getGroupStones(pos) {
+    const ncTotal = this.numCells;
+    if (pos < 0 || pos >= ncTotal) return [];
+    const color = this.grid[pos];
+    if (color === EMPTY) return [];
+
+    const grid = this.grid;
+    const { nb, count } = getNeighbors(this.boardSize);
+    _visited8.fill(0, 0, ncTotal);
+    const stones = [];
+    let sp = 0;
+    _stack[sp++] = pos;
+    _visited8[pos] = 1;
+
+    while (sp > 0) {
+      const cur = _stack[--sp];
+      stones.push(cur);
+      const cb = cur * 4;
+      const cnc = count[cur];
+      for (let j = 0; j < cnc; j++) {
+        const n2 = nb[cb + j];
+        if (grid[n2] === color && !_visited8[n2]) {
+          _visited8[n2] = 1;
+          _stack[sp++] = n2;
+        }
+      }
+    }
+    return stones;
+  }
+
+  /**
+   * Exact Tromp-Taylor / Chinese Area Scoring with optional dead-stone removal.
+   * Intersections occupied by stones in `deadStones` are treated as empty territory.
    * ownership: Int8Array(numCells), +1 Black, -1 White, 0 neutral.
    */
-  computeScoreAndOwnership() {
+  computeScoreAndOwnership(deadStones = null) {
     const ncTotal = this.numCells;
-    const grid = this.grid;
+    const rawGrid = this.grid;
+    let grid = rawGrid;
+    let deadBlackCount = 0;
+    let deadWhiteCount = 0;
+
+    if (deadStones) {
+      const deadList = Array.isArray(deadStones) ? deadStones : Array.from(deadStones);
+      if (deadList.length > 0) {
+        grid = new Int8Array(rawGrid);
+        for (let i = 0; i < deadList.length; i++) {
+          const p = deadList[i];
+          if (p < 0 || p >= ncTotal || grid[p] === EMPTY) continue;
+          if (grid[p] === BLACK) deadBlackCount++;
+          else if (grid[p] === WHITE) deadWhiteCount++;
+          grid[p] = EMPTY;
+        }
+      }
+    }
+
     const { nb, count } = getNeighbors(this.boardSize);
     const ownership = new Int8Array(ncTotal);
     _visited8.fill(0, 0, ncTotal);
@@ -474,7 +526,7 @@ export class GoBoard {
     const whiteScore = whiteArea + this.komi;
     const diff = blackScore - whiteScore;
     const winner = diff > 0 ? BLACK : diff < 0 ? WHITE : 0;
-    return { winner, blackScore, whiteScore, ownership };
+    return { winner, blackScore, whiteScore, ownership, deadBlackCount, deadWhiteCount };
   }
 
   toSnapshot() {
@@ -528,6 +580,38 @@ export class GoBoard {
     b.capturedByWhite = snap.capturedByWhite || 0;
     return b;
   }
+}
+
+/**
+ * Identify dead stone chains from a Black-perspective ownership map (values in [-1, 1]).
+ * Any connected chain whose mean ownership strongly favors the opponent is marked dead.
+ */
+export function detectDeadStonesFromOwnership(board, blackOwnership, threshold = 0.5) {
+  const dead = new Set();
+  if (!blackOwnership || blackOwnership.length < board.numCells) return dead;
+
+  const nc = board.numCells;
+  const grid = board.grid;
+  const seen = new Uint8Array(nc);
+
+  for (let i = 0; i < nc; i++) {
+    const color = grid[i];
+    if (color === EMPTY || seen[i]) continue;
+    const chain = board.getGroupStones(i);
+    let sum = 0;
+    for (let k = 0; k < chain.length; k++) {
+      const p = chain[k];
+      seen[p] = 1;
+      sum += blackOwnership[p] || 0;
+    }
+    const meanOwn = sum / chain.length;
+    if ((color === BLACK && meanOwn < -threshold) || (color === WHITE && meanOwn > threshold)) {
+      for (let k = 0; k < chain.length; k++) {
+        dead.add(chain[k]);
+      }
+    }
+  }
+  return dead;
 }
 
 export function exportSgf(board, meta = {}) {

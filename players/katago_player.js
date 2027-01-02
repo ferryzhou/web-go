@@ -5,6 +5,7 @@
  * schemas, plus user-supplied local .onnx files.
  */
 
+import { BLACK } from "../core/go_board.js";
 import { sharedAiWorker } from "./worker_client.js";
 
 const B10_URLS = {
@@ -28,6 +29,40 @@ const MINI_AZGO_11_URLS = {
   fp32: new URL("../models/mini_azgo_11x11_small.onnx?v=10", import.meta.url).href,
 };
 
+const DEFAULT_EVAL_MODEL_KEY = `katago-b10c128:fp16:${B10_URLS.fp16}`;
+
+const AUTO_RESIGN_FIELD = {
+  key: "autoResign",
+  label: "Auto-Resign",
+  type: "select",
+  default: "on",
+  options: [
+    { value: "on", label: "On (< 3% winrate)" },
+    { value: "off", label: "Off (Play to end)" },
+  ],
+};
+
+export async function evaluateWithDefaultKataGo(snapshot, { onStatus, signal } = {}) {
+  const initRes = await sharedAiWorker.initModel({
+    modelKey: DEFAULT_EVAL_MODEL_KEY,
+    modelUrl: B10_URLS.fp16,
+    preferWebGpu: true,
+    label: "KataGo b10c128 (FP16)",
+    onStatus,
+  });
+  if (signal?.aborted) return null;
+  const evalRes = await sharedAiWorker.evaluate({
+    modelKey: DEFAULT_EVAL_MODEL_KEY,
+    snapshot,
+    signal,
+  });
+  if (!evalRes) return null;
+  return {
+    ...evalRes,
+    backend: evalRes.backend || initRes.backend,
+    estimatorName: "KataGo b10c128",
+  };
+}
 export class KataGoPlayer {
   constructor({ id, name, shortName, urls, defaultPrecision, defaultSims, fixedBatchSize = null, getCustomModel = null }) {
     this.id = id;
@@ -40,11 +75,17 @@ export class KataGoPlayer {
     this.getCustomModel = getCustomModel;
     this.modelKey = null;
     this.backend = "WASM CPU";
+    this.color = BLACK;
+    this._lowWinrateStreak = 0;
+    this._lastMoveCount = -1;
     this.config = {};
   }
 
   async init({ color, config = {}, onStatus }) {
+    this.color = color ?? BLACK;
     this.config = { ...config };
+    this._lowWinrateStreak = 0;
+    this._lastMoveCount = -1;
 
     if (this.getCustomModel) {
       const custom = this.getCustomModel(color);
@@ -86,10 +127,32 @@ export class KataGoPlayer {
     }
   }
 
+  async evaluatePosition(snapshot, { signal } = {}) {
+    if (!this.modelKey) {
+      throw new Error(`${this.shortName} is not initialized.`);
+    }
+    const res = await sharedAiWorker.evaluate({
+      modelKey: this.modelKey,
+      snapshot,
+      signal,
+    });
+    if (!res) return null;
+    return {
+      ...res,
+      backend: res.backend || this.backend,
+      estimatorName: this.shortName,
+    };
+  }
+
   async chooseMove(snapshot, { signal, onProgress } = {}) {
     if (!this.modelKey) {
       throw new Error(`${this.shortName} is not initialized.`);
     }
+    if (snapshot.moveCount <= this._lastMoveCount) {
+      this._lowWinrateStreak = 0;
+    }
+    this._lastMoveCount = snapshot.moveCount;
+
     const n = snapshot.boardSize;
     const batchSize =
       this.fixedBatchSize != null
@@ -114,12 +177,39 @@ export class KataGoPlayer {
       onProgress,
     });
     if (!res) return null;
+
+    const analysis = {
+      ...res,
+      backend: res.backend || this.backend,
+    };
+
+    if (this.config.autoResign !== "off") {
+      const minMoves = n >= 19 ? 60 : n >= 13 ? 35 : n >= 11 ? 26 : n >= 9 ? 20 : 12;
+      const aiWinrate = this.color === BLACK ? res.blackWinrate : 1.0 - res.blackWinrate;
+      const aiLead =
+        res.blackScoreLead == null
+          ? null
+          : this.color === BLACK
+          ? res.blackScoreLead
+          : -res.blackScoreLead;
+      if (snapshot.moveCount >= minMoves && aiWinrate < 0.03 && (aiLead === null || aiLead < -8.0)) {
+        this._lowWinrateStreak += 1;
+      } else {
+        this._lowWinrateStreak = 0;
+      }
+      if (this._lowWinrateStreak >= 3) {
+        return {
+          action: "resign",
+          analysis,
+        };
+      }
+    } else {
+      this._lowWinrateStreak = 0;
+    }
+
     return {
       action: res.action,
-      analysis: {
-        ...res,
-        backend: res.backend || this.backend,
-      },
+      analysis,
     };
   }
 
@@ -173,6 +263,7 @@ export const kataGoB10Descriptor = {
       step: 0.05,
       default: 0.0,
     },
+    AUTO_RESIGN_FIELD,
   ],
   create: () =>
     new KataGoPlayer({
@@ -229,6 +320,7 @@ export const kataGoSuperBrainDescriptor = {
       step: 0.05,
       default: 0.0,
     },
+    AUTO_RESIGN_FIELD,
   ],
   create: () =>
     new KataGoPlayer({
@@ -283,6 +375,7 @@ export const kataGoB28Descriptor = {
       step: 0.05,
       default: 0.0,
     },
+    AUTO_RESIGN_FIELD,
   ],
   create: () =>
     new KataGoPlayer({
@@ -330,6 +423,7 @@ export const miniAzgo11SmallDescriptor = {
       step: 0.05,
       default: 0.0,
     },
+    AUTO_RESIGN_FIELD,
   ],
   create: () =>
     new KataGoPlayer({
@@ -384,6 +478,7 @@ export function createCustomKataGoDescriptor(getCustomModelForColor) {
         step: 0.05,
         default: 0.0,
       },
+      AUTO_RESIGN_FIELD,
     ],
     create: () =>
       new KataGoPlayer({

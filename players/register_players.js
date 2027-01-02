@@ -6,11 +6,16 @@ import { PlayerRegistry } from "../core/player_interface.js";
 import { humanPlayerDescriptor } from "./human_player.js";
 import {
   createCustomKataGoDescriptor,
+  evaluateWithDefaultKataGo,
   kataGoB10Descriptor,
   kataGoB28Descriptor,
   kataGoSuperBrainDescriptor,
   miniAzgo11SmallDescriptor,
 } from "./katago_player.js";
+
+export function createDefaultPositionEvaluator() {
+  return (snapshot, opts) => evaluateWithDefaultKataGo(snapshot, opts);
+}
 
 export function createDefaultRegistry(getCustomModelForColor) {
   const registry = new PlayerRegistry();

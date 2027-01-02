@@ -304,6 +304,27 @@ input {
   color: var(--text);
 }
 
+.scoring-card {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent);
+  background: linear-gradient(180deg, rgba(214, 164, 91, 0.14), var(--surface) 70%);
+  box-shadow: var(--shadow-sm);
+}
+
+.scoring-card.visible {
+  display: flex;
+}
+
+.scoring-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .gameover-card {
   display: none;
   flex-direction: column;

@@ -253,12 +253,13 @@ export class BoardView {
     }
   }
 
-  _renderOwnership({ snapshot, analysis, finalScore, showOwnership, isGameOver }) {
+  _renderOwnership({ snapshot, analysis, finalScore, showOwnership, isGameOver, isScoring }) {
     this._layerOwn.innerHTML = "";
     const n = snapshot.boardSize;
     const { cell, cx, cy } = this._geometry;
 
-    const map = isGameOver && finalScore?.ownership
+    const showFinalMap = isGameOver || isScoring;
+    const map = showFinalMap && finalScore?.ownership
       ? finalScore.ownership
       : showOwnership && analysis?.blackOwnership
       ? analysis.blackOwnership
@@ -273,12 +274,12 @@ export class BoardView {
         const val = map[a];
         const mag = Math.abs(val);
         if (mag < 0.14) continue;
-        if (!isGameOver && snapshot.grid[a] === BLACK && val > 0) continue;
-        if (!isGameOver && snapshot.grid[a] === WHITE && val < 0) continue;
-        const opacity = isGameOver ? 0.68 : Math.min(0.72, mag * 0.78);
+        if (!showFinalMap && snapshot.grid[a] === BLACK && val > 0) continue;
+        if (!showFinalMap && snapshot.grid[a] === WHITE && val < 0) continue;
+        const opacity = showFinalMap ? 0.68 : Math.min(0.72, mag * 0.78);
         const fill = val > 0 ? "#12151a" : "#fcfbf7";
         const stroke = val > 0 ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.26)";
-        const size = isGameOver ? cell * 0.3 : Math.max(cell * 0.18, sq * mag);
+        const size = showFinalMap ? cell * 0.32 : Math.max(cell * 0.18, sq * mag);
         el("rect", {
           x: cx(c) - size / 2,
           y: cy(r) - size / 2,
@@ -294,10 +295,11 @@ export class BoardView {
     }
   }
 
-  _renderStones({ snapshot, showMoveNumbers }) {
+  _renderStones({ snapshot, showMoveNumbers, deadStones }) {
     this._layerStones.innerHTML = "";
     const n = snapshot.boardSize;
     const { stoneR, cx, cy } = this._geometry;
+    const deadSet = deadStones instanceof Set ? deadStones : new Set(deadStones || []);
 
     let stoneMoveNum = null;
     if (showMoveNumbers) {
@@ -322,6 +324,7 @@ export class BoardView {
         if (st === EMPTY) continue;
         const x = cx(c);
         const y = cy(r);
+        const isDead = deadSet.has(a);
 
         el("circle", {
           cx: x,
@@ -330,10 +333,23 @@ export class BoardView {
           fill: st === BLACK ? "url(#stone-black-grad)" : "url(#stone-white-grad)",
           stroke: st === BLACK ? "rgba(0,0,0,0.4)" : "rgba(70,58,42,0.42)",
           "stroke-width": 0.85,
-          filter: "url(#stone-shadow)",
+          "fill-opacity": isDead ? 0.36 : 1,
+          "stroke-opacity": isDead ? 0.42 : 1,
+          filter: isDead ? null : "url(#stone-shadow)",
         }, this._layerStones);
 
-        if (showMoveNumbers && stoneMoveNum[a] > 0) {
+        if (isDead) {
+          const d = stoneR * 0.42;
+          const xColor = st === BLACK ? "#e86a6a" : "#b8332a";
+          el("line", {
+            x1: x - d, y1: y - d, x2: x + d, y2: y + d,
+            stroke: xColor, "stroke-width": Math.max(2, stoneR * 0.16), "stroke-linecap": "round",
+          }, this._layerStones);
+          el("line", {
+            x1: x + d, y1: y - d, x2: x - d, y2: y + d,
+            stroke: xColor, "stroke-width": Math.max(2, stoneR * 0.16), "stroke-linecap": "round",
+          }, this._layerStones);
+        } else if (showMoveNumbers && stoneMoveNum[a] > 0) {
           const isLast = a === lastAction;
           const lbl = el("text", {
             x,
@@ -386,11 +402,11 @@ export class BoardView {
     this._layerOverlays.innerHTML = "";
     this._layerHover.innerHTML = "";
 
-    const { snapshot, analysis, showTopMoves, interactive } = props;
+    const { snapshot, analysis, showTopMoves, interactive, isScoring } = props;
     const n = snapshot.boardSize;
     const { stoneR, cx, cy } = this._geometry;
 
-    if (showTopMoves && analysis?.topMoves?.length && analysis.showCandidatesOnBoard !== false) {
+    if (!isScoring && showTopMoves && analysis?.topMoves?.length && analysis.showCandidatesOnBoard !== false) {
       const useVisits = (analysis.sims || 0) > 1;
       const maxVisits = Math.max(1, ...analysis.topMoves.map((m) => m.visits || 0));
       const maxPrior = Math.max(0.001, ...analysis.topMoves.map((m) => m.prior || 0));
@@ -432,7 +448,7 @@ export class BoardView {
         }, this._layerOverlays);
         txt.textContent = label;
       });
-    } else if (this.highlightAction >= 0 && this.highlightAction < n * n) {
+    } else if (!isScoring && this.highlightAction >= 0 && this.highlightAction < n * n) {
       const r = Math.floor(this.highlightAction / n);
       const c = this.highlightAction % n;
       el("circle", {
@@ -445,7 +461,25 @@ export class BoardView {
       }, this._layerOverlays);
     }
 
-    if (interactive && this.hoverAction >= 0 && this.hoverAction < n * n) {
+    if (isScoring && this.hoverAction >= 0 && this.hoverAction < n * n) {
+      if (snapshot.grid[this.hoverAction] !== EMPTY) {
+        const board = GoBoard.fromSnapshot(snapshot);
+        const chain = board.getGroupStones(this.hoverAction);
+        for (const pos of chain) {
+          const r = Math.floor(pos / n);
+          const c = pos % n;
+          el("circle", {
+            cx: cx(c),
+            cy: cy(r),
+            r: stoneR * 0.96,
+            fill: "rgba(214, 164, 91, 0.16)",
+            stroke: "#d6a45b",
+            "stroke-width": Math.max(2, stoneR * 0.12),
+            "pointer-events": "none",
+          }, this._layerHover);
+        }
+      }
+    } else if (interactive && this.hoverAction >= 0 && this.hoverAction < n * n) {
       const board = GoBoard.fromSnapshot(snapshot);
       if (board.isLegal(this.hoverAction)) {
         const r = Math.floor(this.hoverAction / n);

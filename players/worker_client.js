@@ -124,6 +124,17 @@ class AiWorkerClient {
       { signal, onProgress }
     );
   }
+
+  evaluate({ modelKey, snapshot, signal }) {
+    return this._send(
+      {
+        type: "evaluate",
+        modelKey,
+        snapshot,
+      },
+      { signal }
+    );
+  }
 }
 
 export const sharedAiWorker = new AiWorkerClient();
